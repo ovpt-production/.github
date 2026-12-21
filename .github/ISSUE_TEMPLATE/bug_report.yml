@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a reproducible defect
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      placeholder: Concise summary of the bug and observed impact
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      placeholder: Exact commands, version/tag (vYY.MM.DD.FIX), and environment
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
