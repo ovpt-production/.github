@@ -1,0 +1,4 @@
+# Organization baseline ownership (inherited where not overridden)
+* @ovpt-production/platform-admins
+/.github/ @ovpt-production/security
+/SECURITY.md @ovpt-production/security
