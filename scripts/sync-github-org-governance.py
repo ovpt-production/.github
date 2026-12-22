@@ -61,6 +61,13 @@ EXPECTED_PUBLIC_PACKAGES: tuple[str, ...] = (
     "ai-guard-control",
 )
 
+EXPECTED_OIDC_SUB_CLAIMS: list[str] = [
+    "repo",
+    "context",
+    "repository_owner_id",
+    "job_workflow_ref",
+]
+
 EXPECTED_TEAM_REPOS: dict[str, dict[str, str]] = {
     "platform-admins": {r: "admin" for r in (*REPOS.keys(), ".github")},
     "security": {r: "triage" for r in (*REPOS.keys(), ".github")},
@@ -149,6 +156,10 @@ def audit() -> int:
     check(rc == 0 and isinstance(fp, dict) and fp.get("approval_policy") == "all_external_contributors",
           "org fork-pr-contributor-approval == all_external_contributors")
 
+    rc, oidc, _ = gh_api(f"orgs/{ORG}/actions/oidc/customization/sub")
+    check(rc == 0 and isinstance(oidc, dict) and oidc.get("include_claim_keys") == EXPECTED_OIDC_SUB_CLAIMS,
+          f"org OIDC sub claims == {EXPECTED_OIDC_SUB_CLAIMS}")
+
     rc, vs, _ = gh_api(f"orgs/{ORG}/actions/variables?per_page=100")
     vmap = {v["name"]: v["value"] for v in (vs.get("variables", []) if isinstance(vs, dict) else [])}
     for k, want in EXPECTED_ORG_VARS.items():
@@ -233,6 +244,12 @@ def audit() -> int:
             and rd.get("has_projects") is False,
             f"repo hygiene on {repo} (default=main, delete_branch_on_merge, auto_merge, no wiki/projects)",
         )
+        rc_o, od, _ = gh_api(f"repos/{ORG}/{repo}/actions/oidc/customization/sub")
+        check(
+            rc_o == 0 and isinstance(od, dict) and od.get("use_default") is False
+            and od.get("include_claim_keys") == EXPECTED_OIDC_SUB_CLAIMS,
+            f"repo {repo} OIDC custom sub active",
+        )
         if want_props["exposure"] == "public-oss":
             rc_p, pd, _ = gh_api(f"repos/{ORG}/{repo}/actions/permissions/fork-pr-contributor-approval")
             check(rc_p == 0 and isinstance(pd, dict) and pd.get("approval_policy") == "all_external_contributors",
@@ -278,6 +295,14 @@ def apply_baseline() -> int:
     gh_api(f"orgs/{ORG}/actions/permissions/fork-pr-contributor-approval", "PUT", {
         "approval_policy": "all_external_contributors",
     })
+    gh_api(f"orgs/{ORG}/actions/oidc/customization/sub", "PUT", {
+        "include_claim_keys": EXPECTED_OIDC_SUB_CLAIMS,
+    })
+    for repo in (*REPOS.keys(), ".github"):
+        gh_api(f"repos/{ORG}/{repo}/actions/oidc/customization/sub", "PUT", {
+            "use_default": False,
+            "include_claim_keys": EXPECTED_OIDC_SUB_CLAIMS,
+        })
     for repo, props in REPOS.items():
         gh_api(f"repos/{ORG}/{repo}", "PATCH", {
             "default_branch": "main",
