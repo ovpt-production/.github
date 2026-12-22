@@ -1,0 +1,219 @@
+# OVPT Secret Guard — Comprehensive Open-Source Starter Pack + OVPT / AI / Cloud / Infra Rules ($0)
+#
+# Base layer:
+#   `[extend] useDefault = true` loads the full official Gitleaks 8.30+ ruleset (~220+ rules:
+#   AWS, GCP, Azure, GitHub PAT/Fine-Grained/App/OAuth, GitLab, Stripe, Slack, Twilio, SendGrid,
+#   OpenAI, Anthropic, PyPI, npm, Docker, PEM/SSH/PGP private keys, generic high-entropy keys...).
+#
+# Extended layers below add high-confidence, low-false-positive community + OVPT rules:
+#   1. OVPT / Homelab / Sovereign Infra (Age, OpenBao/Vault, Docker Hub OAT/PAT, Keycloak, TrueNAS, Kubeconfig/Talos)
+#   2. Modern AI / LLM Providers (OpenRouter, Anthropic, OpenAI proj/svcacct, Gemini, Groq, Perplexity, xAI, HuggingFace, Mistral, DeepSeek)
+#   3. Cloud / EU Sovereign / DevOps / Network (Scaleway, OVH, Cloudflare, Vercel, Supabase, Tailscale, WireGuard)
+#   4. Database & Broker URIs with embedded non-localhost passwords (PostgreSQL, MySQL, MongoDB, Redis, AMQP, NATS)
+
+title = "OVPT Secret Guard — Full Starter Pack + OVPT Custom Rules"
+
+[extend]
+useDefault = true
+
+# ==============================================================================
+# 1. OVPT / Homelab / Sovereign Infrastructure
+# ==============================================================================
+
+[[rules]]
+id = "ovpt-age-private-key"
+description = "OVPT Age backup private identity key (AGE-SECRET-KEY-1...)"
+regex = '''AGE-SECRET-KEY-1[0-9A-Z]{58}'''
+keywords = ["age-secret-key-1"]
+
+[[rules]]
+id = "ovpt-openbao-token"
+description = "OVPT OpenBao / HashiCorp Vault service, batch, or recovery token"
+regex = '''\bhv[bsr]\.[A-Za-z0-9_-]{24,}\b'''
+keywords = ["hvs.", "hvb.", "hvr."]
+
+[[rules]]
+id = "ovpt-dockerhub-oat"
+description = "Docker Hub Organization Access Token (dckr_oat_...)"
+regex = '''\bdckr_oat_[A-Za-z0-9_-]{20,}\b'''
+keywords = ["dckr_oat_"]
+
+[[rules]]
+id = "ovpt-dockerhub-pat"
+description = "Docker Hub Personal Access Token (dckr_pat_...)"
+regex = '''\bdckr_pat_[A-Za-z0-9_-]{20,}\b'''
+keywords = ["dckr_pat_"]
+
+[[rules]]
+id = "ovpt-kubeconfig-inline-key"
+description = "Kubernetes / Talos inline base64 private key (client-key-data)"
+regex = '''(?i)client-key-data\s*:\s*['"]?[A-Za-z0-9+/]{80,}={0,2}['"]?'''
+keywords = ["client-key-data"]
+
+[[rules]]
+id = "ovpt-truenas-api-key"
+description = "TrueNAS SCALE API key assignment"
+regex = '''(?i)truenas[_-]?api[_-]?key\s*[:=]\s*['"]?[0-9]+-[A-Za-z0-9]{48,}['"]?'''
+keywords = ["truenas"]
+
+[[rules]]
+id = "ovpt-keycloak-admin-secret"
+description = "Hardcoded Keycloak admin password or OIDC client secret"
+regex = '''(?i)\b(?:KC_BOOTSTRAP_ADMIN_PASSWORD|KEYCLOAK_ADMIN_PASSWORD|OIDC_CLIENT_SECRET)\s*[:=]\s*['"]?([A-Za-z0-9_./+=-]{20,})['"]?'''
+secretGroup = 1
+keywords = ["kc_bootstrap_admin_password", "keycloak_admin_password", "oidc_client_secret"]
+  [[rules.allowlists]]
+  regexes = [
+    '''(?i)(changeme|example|dummy|test|placeholder|redacted|your[-_])''',
+    '''^\$''',
+  ]
+
+# ==============================================================================
+# 2. Modern AI / LLM Providers (2025/2026)
+# ==============================================================================
+
+[[rules]]
+id = "ai-openrouter-api-key"
+description = "OpenRouter API Key (sk-or-v1-...)"
+regex = '''\bsk-or-v1-[0-9a-f]{64}\b'''
+keywords = ["sk-or-v1-"]
+
+[[rules]]
+id = "ai-anthropic-api-key"
+description = "Anthropic API / Admin Key (sk-ant-...)"
+regex = '''\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{80,}\b'''
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "ai-openai-project-key"
+description = "OpenAI Project / Service Account / Admin Key"
+regex = '''\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{48,}\b'''
+keywords = ["sk-proj-", "sk-svcacct-", "sk-admin-"]
+
+[[rules]]
+id = "ai-google-api-key"
+description = "Google Cloud / Gemini API Key (AIzaSy...)"
+regex = '''\bAIzaSy[0-9A-Za-z_-]{33}\b'''
+keywords = ["aizasy"]
+
+[[rules]]
+id = "ai-groq-api-key"
+description = "Groq API Key (gsk_...)"
+regex = '''\bgsk_[A-Za-z0-9]{52}\b'''
+keywords = ["gsk_"]
+
+[[rules]]
+id = "ai-perplexity-api-key"
+description = "Perplexity API Key (pplx-...)"
+regex = '''\bpplx-[0-9a-f]{48}\b'''
+keywords = ["pplx-"]
+
+[[rules]]
+id = "ai-xai-api-key"
+description = "xAI / Grok API Key (xai-...)"
+regex = '''\bxai-[A-Za-z0-9]{64,}\b'''
+keywords = ["xai-"]
+
+[[rules]]
+id = "ai-huggingface-token"
+description = "Hugging Face Access Token (hf_...)"
+regex = '''\bhf_[A-Za-z0-9]{34,}\b'''
+keywords = ["hf_"]
+
+[[rules]]
+id = "ai-mistral-api-key"
+description = "Mistral AI API Key assignment"
+regex = '''(?i)\bmistral[_-]?api[_-]?key\s*[:=]\s*['"]?[A-Za-z0-9]{32}['"]?'''
+keywords = ["mistral"]
+
+[[rules]]
+id = "ai-deepseek-api-key"
+description = "DeepSeek API Key assignment"
+regex = '''(?i)\bdeepseek[_-]?api[_-]?key\s*[:=]\s*['"]?sk-[0-9a-f]{32}['"]?'''
+keywords = ["deepseek"]
+
+# ==============================================================================
+# 3. Cloud / EU Sovereign / DevOps / Network
+# ==============================================================================
+
+[[rules]]
+id = "cloud-scaleway-secret-key"
+description = "Scaleway Secret Key assignment"
+regex = '''(?i)\bscw[_-]?secret[_-]?key\s*[:=]\s*['"]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}['"]?'''
+keywords = ["scw_secret_key", "scw-secret-key"]
+
+[[rules]]
+id = "cloud-ovh-secret"
+description = "OVHcloud Application Secret or Consumer Key"
+regex = '''(?i)\bovh[_-]?(?:application[_-]?secret|consumer[_-]?key)\s*[:=]\s*['"]?[A-Za-z0-9]{32}['"]?'''
+keywords = ["ovh_application_secret", "ovh_consumer_key", "ovh-application-secret", "ovh-consumer-key"]
+
+[[rules]]
+id = "cloud-cloudflare-token"
+description = "Cloudflare API Token assignment"
+regex = '''(?i)\bcloudflare[_-]?(?:api[_-]?)?token\s*[:=]\s*['"]?[A-Za-z0-9_-]{40}['"]?'''
+keywords = ["cloudflare"]
+
+[[rules]]
+id = "cloud-vercel-token"
+description = "Vercel Platform Token (vcp_...)"
+regex = '''\bvcp_[A-Za-z0-9]{24,}\b'''
+keywords = ["vcp_"]
+
+[[rules]]
+id = "cloud-supabase-pat"
+description = "Supabase Personal Access Token (sbp_...)"
+regex = '''\bsbp_[0-9a-f]{40}\b'''
+keywords = ["sbp_"]
+
+[[rules]]
+id = "infra-tailscale-key"
+description = "Tailscale Auth / API / OAuth Key"
+regex = '''\btskey-(?:auth|api|client)-[A-Za-z0-9_-]{20,}\b'''
+keywords = ["tskey-"]
+
+[[rules]]
+id = "infra-wireguard-private-key"
+description = "WireGuard Private Key assignment"
+regex = '''(?i)\b(?:PrivateKey|WG_PRIVATE_KEY)\s*[:=]\s*['"]?[A-Za-z0-9+/]{42,43}=['"]?'''
+keywords = ["privatekey", "wg_private_key"]
+
+# ==============================================================================
+# 4. Database & Message Broker Connection URIs with Non-Local Credentials
+# ==============================================================================
+
+[[rules]]
+id = "db-uri-credentials"
+description = "Database or message broker URI with embedded non-local password"
+regex = '''(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|nats)://[^:\s/@'"{}$]{1,64}:([^@\s'"${}]{10,})@([A-Za-z0-9._:-]+)'''
+secretGroup = 1
+keywords = ["://"]
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''(?i)@(localhost|127\.0\.0\.1|\[::1\]|example\.|test\.|postgres\b|pg\b|redis\b|db\b|nats\b|rabbitmq\b|minio\b|ovpt\.test|k8s\.home\.arpa)''',
+  ]
+
+# ==============================================================================
+# Global Allowlist (Lockfiles, Checksums, Guard Self-Files, Explicit Placeholders)
+# ==============================================================================
+
+[allowlist]
+description = "Global allowlist for lockfiles, checksums, and explicit placeholders"
+paths = [
+  '''(^|/)Cargo\.lock$''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+  '''(^|/)yarn\.lock$''',
+  '''(^|/)SHA256SUMS(\.txt)?$''',
+  '''(^|/)gitleaks\.toml$''',
+  '''(^|/)test_ovpt_secret_guard\.py$''',
+]
+stopwords = [
+  "EXAMPLE",
+  "PLACEHOLDER",
+  "REPLACE_ME",
+  "CHANGEME",
+  "DUMMY",
+  "REDACTED",
+]
