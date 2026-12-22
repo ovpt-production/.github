@@ -268,6 +268,14 @@ def audit() -> int:
             check(rc_p == 0 and isinstance(pd, dict) and pd.get("approval_policy") == "all_external_contributors",
                   f"public repo {repo} fork PR approval == all_external_contributors")
 
+    # 10. Centralized $0 Secret Guard artifacts in ovpt-production/.github
+    for path_rel in ("config/gitleaks.toml", ".github/workflows/secret-scan.yml"):
+        rc_f, fd, _ = gh_api(f"repos/{ORG}/.github/contents/{path_rel}")
+        check(
+            rc_f == 0 and isinstance(fd, dict) and fd.get("type") == "file",
+            f".github centralized Secret Guard file present ({path_rel})",
+        )
+
     print(f"\n=== Result: {ok_count} PASS, {len(fails)} FAIL ===")
     return 0 if not fails else 1
 
