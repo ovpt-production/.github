@@ -137,7 +137,8 @@ def audit() -> int:
         check(org.get("members_can_create_repositories") is False, "members_can_create_repositories == false")
         check(org.get("members_can_create_pages") is False, "members_can_create_pages == false")
         check(org.get("members_can_fork_private_repositories") is False, "members_can_fork_private_repositories == false")
-        check(org.get("secret_scanning_push_protection_enabled_for_new_repositories") is True, "secret_scanning_push_protection for new repos == true")
+        check(org.get("secret_scanning_push_protection_enabled_for_new_repositories") is False,
+              "org default secret_scanning_push_protection == false (Option D: governed by split public/private configs)")
 
     rc, ap, _ = gh_api(f"orgs/{ORG}/actions/permissions")
     check(rc == 0 and isinstance(ap, dict) and ap.get("allowed_actions") == "selected" and ap.get("sha_pinning_required") is True,
@@ -183,14 +184,26 @@ def audit() -> int:
               "ruleset ovpt-protect-main-and-dev has zero bypass_actors (dev/main deletion impossible)")
 
     rc, cfgs, _ = gh_api(f"orgs/{ORG}/code-security/configurations")
-    c = next((x for x in (cfgs if isinstance(cfgs, list) else []) if x.get("name") == "ovpt-enterprise-security-baseline"), None)
+    cfg_map = {x.get("name"): x for x in (cfgs if isinstance(cfgs, list) else [])}
+    pub_c = cfg_map.get("ovpt-public-oss-security")
+    priv_c = cfg_map.get("ovpt-private-code-security")
     check(
-        bool(c)
-        and c.get("enforcement") == "enforced"
-        and c.get("secret_scanning_push_protection") == "enabled"
-        and c.get("secret_scanning_generic_secrets") == "enabled"
-        and c.get("secret_scanning_extended_metadata") == "enabled",
-        "code-security config ovpt-enterprise-security-baseline enforced (PP + generic AI + ext metadata)",
+        bool(pub_c)
+        and pub_c.get("enforcement") == "enforced"
+        and pub_c.get("code_scanning_default_setup") == "enabled"
+        and pub_c.get("secret_scanning_push_protection") == "enabled"
+        and pub_c.get("secret_scanning_generic_secrets") == "enabled"
+        and pub_c.get("secret_scanning_extended_metadata") == "enabled",
+        "code-security config ovpt-public-oss-security enforced ($0 public OSS: CodeQL + full Secret Protection)",
+    )
+    check(
+        bool(priv_c)
+        and priv_c.get("enforcement") == "enforced"
+        and priv_c.get("advanced_security") == "code_security"
+        and priv_c.get("code_scanning_default_setup") == "enabled"
+        and priv_c.get("secret_scanning") == "disabled"
+        and priv_c.get("secret_scanning_push_protection") == "disabled",
+        "code-security config ovpt-private-code-security enforced (Option D: Code Security ON, paid Secret Protection OFF)",
     )
 
     rc, pats, _ = gh_api(f"orgs/{ORG}/secret-scanning/custom-patterns")
@@ -274,9 +287,9 @@ def apply_baseline() -> int:
         "dependency_graph_enabled_for_new_repositories": True,
         "dependabot_alerts_enabled_for_new_repositories": True,
         "dependabot_security_updates_enabled_for_new_repositories": False,
-        "secret_scanning_enabled_for_new_repositories": True,
-        "secret_scanning_push_protection_enabled_for_new_repositories": True,
-        "secret_scanning_validity_checks_enabled": True,
+        "secret_scanning_enabled_for_new_repositories": False,
+        "secret_scanning_push_protection_enabled_for_new_repositories": False,
+        "secret_scanning_validity_checks_enabled": False,
     })
     gh_api(f"orgs/{ORG}/actions/permissions", "PUT", {
         "enabled_repositories": "all",
