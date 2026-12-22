@@ -66,6 +66,7 @@ keywords = ["kc_bootstrap_admin_password", "keycloak_admin_password", "oidc_clie
   regexes = [
     '''(?i)(changeme|example|dummy|test|placeholder|redacted|your[-_])''',
     '''^\$''',
+    '''^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*$''',
   ]
 
 # ==============================================================================
@@ -192,6 +193,8 @@ keywords = ["://"]
   regexTarget = "match"
   regexes = [
     '''(?i)@(localhost|127\.0\.0\.1|\[::1\]|example\.|test\.|postgres\b|pg\b|redis\b|db\b|nats\b|rabbitmq\b|minio\b|ovpt\.test|k8s\.home\.arpa)''',
+    '''(?i)@[a-z0-9_-]*-local-(?:pg|postgres|db|redis|nats)\b''',
+    '''(?i):local_[a-z0-9_]*_pw@''',
   ]
 
 # ==============================================================================
