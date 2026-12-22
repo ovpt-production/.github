@@ -26,9 +26,10 @@ jobs:
           claims = json.loads(base64.urlsafe_b64decode(payload).decode())
           print("OIDC iss:", claims.get("iss"))
           print("OIDC sub:", claims.get("sub"))
+          print("OIDC repository_owner_id:", claims.get("repository_owner_id"))
           print("OIDC job_workflow_ref:", claims.get("job_workflow_ref"))
-          assert "repository_owner_id:" in claims.get("sub", ""), f"Missing repository_owner_id in sub: {claims.get('sub')}"
-          assert "job_workflow_ref:" in claims.get("sub", ""), f"Missing job_workflow_ref in sub: {claims.get('sub')}"
+          assert "repository_owner_id:" in claims.get("sub", ""), f"Unexpected sub: {claims.get('sub')}"
+          assert "job_workflow_ref:" in claims.get("sub", ""), f"Unexpected sub: {claims.get('sub')}"
           print("CUSTOM_OIDC_SUB_VERIFIED=OK")
           PY
 
