@@ -1,0 +1,75 @@
+name: Weekly Org Governance Drift Audit
+
+on:
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: org-governance-audit
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Governance Drift Audit (Read-Only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout .github
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Mint short-lived GitHub App token (ovpt-automation-bot)
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.OVPT_APP_ID }}
+          private-key: ${{ secrets.OVPT_APP_PRIVATE_KEY }}
+          owner: ovpt-production
+
+      - name: Run read-only governance audit
+        id: audit
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -o pipefail
+          python3 -B scripts/sync-github-org-governance.py --audit | tee "$RUNNER_TEMP/audit.log"
+
+      - name: Publish summary & manage deduplicated drift issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## OVPT GitHub Enterprise Governance Drift Audit"
+            echo ""
+            echo "- **Status**: \`$AUDIT_OUTCOME\`"
+            echo "- **Run**: $RUN_URL"
+            echo ""
+            echo '```text'
+            cat "$RUNNER_TEMP/audit.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          TITLE="[Governance Drift] ovpt-production"
+          EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "$TITLE in:title" --json number,title --jq '.[] | select(.title == "'"$TITLE"'") | .number' | head -n 1 || true)
+
+          if [[ "$AUDIT_OUTCOME" != "success" ]]; then
+            BODY=$(printf "Dérive détectée sur la gouvernance GitHub Enterprise \`ovpt-production\`.\n\n- Run : %s\n\n\`\`\`text\n%s\n\`\`\`\n" "$RUN_URL" "$(grep -E '\[FAIL\]|=== Result:' "$RUNNER_TEMP/audit.log" || tail -n 30 "$RUNNER_TEMP/audit.log")")
+            if [[ -n "$EXISTING" ]]; then
+              gh issue comment "$EXISTING" -R "$GITHUB_REPOSITORY" --body "$BODY"
+            else
+              gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+            fi
+            exit 1
+          elif [[ -n "$EXISTING" ]]; then
+            gh issue close "$EXISTING" -R "$GITHUB_REPOSITORY" --comment "Gouvernance de nouveau 100 % conforme : $RUN_URL"
+          fi
