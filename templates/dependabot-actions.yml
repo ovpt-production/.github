@@ -1,0 +1,22 @@
+# Canonical OVPT Dependabot template (github-actions ONLY — zero overlap with CVE-Watch)
+# Copy to `.github/dependabot.yml` on each repository to keep 40-char Action SHAs up to date automatically.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Paris"
+    open-pull-requests-limit: 2
+    labels:
+      - "ci"
+      - "dependencies"
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
