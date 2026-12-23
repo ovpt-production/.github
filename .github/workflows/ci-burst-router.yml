@@ -1,0 +1,61 @@
+name: Dynamic CI Burst Router (NAS <-> GitHub-Hosted)
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry-run only (do not modify CI_RUNS_ON)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-burst-router
+  cancel-in-progress: true
+
+jobs:
+  route:
+    name: Evaluate NAS Saturation & Burst Routing
+    # Fast-exit with 0 work if kill-switch org var CI_BURST_ENABLED is not 'true' (unless manually dispatched)
+    if: github.event_name == 'workflow_dispatch' || vars.CI_BURST_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout .github
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Mint short-lived GitHub App token (ovpt-automation-bot)
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.OVPT_APP_ID }}
+          private-key: ${{ secrets.OVPT_APP_PRIVATE_KEY }}
+          owner: ovpt-production
+          permission-actions: read
+          permission-organization-self-hosted-runners: read
+          permission-organization-actions-variables: write
+
+      - name: Run dynamic burst decision
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [[ "$DRY_RUN" == "true" ]]; then
+            EXTRA+=(--dry-run)
+          fi
+          python3 -B scripts/ci_burst_router.py "${EXTRA[@]}" | tee "$RUNNER_TEMP/burst.log"
+          {
+            echo "## OVPT Dynamic CI Burst Router"
+            echo '```text'
+            cat "$RUNNER_TEMP/burst.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

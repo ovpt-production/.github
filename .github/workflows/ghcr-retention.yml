@@ -1,0 +1,72 @@
+name: Weekly GHCR Retention Guard
+
+on:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Delete expired versions (false = dry-run preview)"
+        required: false
+        type: boolean
+        default: false
+      keep_recent:
+        description: "Recent non-CalVer tagged versions to keep per package"
+        required: false
+        type: string
+        default: "5"
+      min_age_days:
+        description: "Minimum age in days before purging stale/untagged versions"
+        required: false
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-retention
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: GHCR Retention Cleanup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout .github
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Mint short-lived GitHub App token (ovpt-automation-bot)
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.OVPT_APP_ID }}
+          private-key: ${{ secrets.OVPT_APP_PRIVATE_KEY }}
+          owner: ovpt-production
+          permission-packages: write
+
+      - name: Execute GHCR retention policy
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APPLY_FLAG: ${{ github.event_name == 'schedule' || inputs.apply == true }}
+          KEEP_RECENT: ${{ inputs.keep_recent || '5' }}
+          MIN_AGE_DAYS: ${{ inputs.min_age_days || '30' }}
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [[ "$APPLY_FLAG" == "true" ]]; then
+            EXTRA+=(--apply)
+          fi
+          python3 -B scripts/ghcr_retention.py \
+            --keep-recent "$KEEP_RECENT" \
+            --min-age-days "$MIN_AGE_DAYS" \
+            "${EXTRA[@]}" | tee "$RUNNER_TEMP/ghcr-retention.log"
+          {
+            echo "## OVPT GHCR Retention Guard"
+            echo '```text'
+            cat "$RUNNER_TEMP/ghcr-retention.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
