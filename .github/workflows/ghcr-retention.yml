@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: ghcr-retention
@@ -39,23 +40,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Mint short-lived GitHub App token (ovpt-automation-bot)
-        id: app-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ vars.OVPT_APP_ID }}
-          private-key: ${{ secrets.OVPT_APP_PRIVATE_KEY }}
-          owner: ovpt-production
-          permission-packages: write
-
       - name: Execute GHCR retention policy
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GHCR_CLEANUP_TOKEN }}
           APPLY_FLAG: ${{ github.event_name == 'schedule' || inputs.apply == true }}
           KEEP_RECENT: ${{ inputs.keep_recent || '5' }}
           MIN_AGE_DAYS: ${{ inputs.min_age_days || '30' }}
         run: |
           set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "SKIP: GitHub Packages org API (/orgs/ovpt-production/packages) does not accept GitHub App tokens."
+            echo "Either set org secret GHCR_CLEANUP_TOKEN (classic PAT with read:packages + delete:packages)"
+            echo "or run locally via gh CLI: python3 -B /Volumes/personal_folder/ovtp-ops/scripts/release/ghcr_retention.py [--apply]"
+            exit 0
+          fi
           EXTRA=()
           if [[ "$APPLY_FLAG" == "true" ]]; then
             EXTRA+=(--apply)
