@@ -89,6 +89,11 @@ EXPECTED_RULESETS: tuple[str, ...] = (
     "ovpt-push-hygiene-secrets-and-size",
 )
 
+EXPECTED_EVALUATE_OR_ACTIVE_RULESETS: tuple[str, ...] = (
+    "ovpt-branch-and-commit-hygiene",
+    "ovpt-codeql-merge-gate",
+)
+
 EXPECTED_RUNNER_GROUPS: dict[str, bool] = {
     "nas-private": False,
     "nas-release-private": False,
@@ -178,10 +183,17 @@ def audit() -> int:
     rsmap = {x["name"]: x for x in (rs if isinstance(rs, list) else [])}
     for rname in EXPECTED_RULESETS:
         check(rname in rsmap and rsmap[rname].get("enforcement") == "active", f"ruleset {rname} active")
+    for rname in EXPECTED_EVALUATE_OR_ACTIVE_RULESETS:
+        enf = rsmap[rname].get("enforcement") if rname in rsmap else None
+        check(enf in ("evaluate", "active"), f"ruleset {rname} configured ({enf})")
     if "ovpt-protect-main-and-dev" in rsmap:
         rc_d, rsd, _ = gh_api(f"orgs/{ORG}/rulesets/{rsmap['ovpt-protect-main-and-dev']['id']}")
         check(rc_d == 0 and isinstance(rsd, dict) and rsd.get("bypass_actors") == [],
               "ruleset ovpt-protect-main-and-dev has zero bypass_actors (dev/main deletion impossible)")
+    if "ovpt-push-hygiene-secrets-and-size" in rsmap:
+        rc_p, rsp, _ = gh_api(f"orgs/{ORG}/rulesets/{rsmap['ovpt-push-hygiene-secrets-and-size']['id']}")
+        check(rc_p == 0 and isinstance(rsp, dict) and rsp.get("bypass_actors") == [],
+              "ruleset ovpt-push-hygiene-secrets-and-size has zero bypass_actors (no accidental secret/size push)")
 
     rc, cfgs, _ = gh_api(f"orgs/{ORG}/code-security/configurations")
     cfg_map = {x.get("name"): x for x in (cfgs if isinstance(cfgs, list) else [])}
