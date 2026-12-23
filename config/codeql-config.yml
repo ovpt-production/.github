@@ -1,0 +1,52 @@
+# Centralized OVPT CodeQL configuration merged with GitHub Default Setup
+# via organization custom property `github-codeql-config-file`.
+# Excludes automated test, E2E, demo, fixture, and qualification suites from
+# security-extended scanning while keeping 100 % of production, deployment,
+# and runtime code audited.
+name: "OVPT CodeQL Config — Exclude Tests & E2E"
+
+paths-ignore:
+  # Automated test, E2E, demo, fixture & qualification directories (root + nested)
+  - "test/**"
+  - "**/test/**"
+  - "tests/**"
+  - "**/tests/**"
+  - "__tests__/**"
+  - "**/__tests__/**"
+  - "e2e/**"
+  - "**/e2e/**"
+  - "demos/**"
+  - "**/demos/**"
+  - "fixtures/**"
+  - "**/fixtures/**"
+  - "qualification/**"
+  - "**/qualification/**"
+  # Standard test & spec file naming conventions (Python, Rust, JS/TS)
+  - "test_*.py"
+  - "**/test_*.py"
+  - "test-*.py"
+  - "**/test-*.py"
+  - "*_test.py"
+  - "**/*_test.py"
+  - "*_test.rs"
+  - "**/*_test.rs"
+  - "*.test.js"
+  - "**/*.test.js"
+  - "*.test.mjs"
+  - "**/*.test.mjs"
+  - "*.test.cjs"
+  - "**/*.test.cjs"
+  - "*.test.ts"
+  - "**/*.test.ts"
+  - "*.test.tsx"
+  - "**/*.test.tsx"
+  - "*.spec.js"
+  - "**/*.spec.js"
+  - "*.spec.mjs"
+  - "**/*.spec.mjs"
+  - "*.spec.cjs"
+  - "**/*.spec.cjs"
+  - "*.spec.ts"
+  - "**/*.spec.ts"
+  - "*.spec.tsx"
+  - "**/*.spec.tsx"
