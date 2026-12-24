@@ -1,9 +1,17 @@
 # Centralized OVPT CodeQL configuration merged with GitHub Default Setup
 # via organization custom property `github-codeql-config-file`.
-# Excludes automated test, E2E, demo, fixture, and qualification suites from
-# security-extended scanning while keeping 100 % of production, deployment,
-# and runtime code audited.
-name: "OVPT CodeQL Config — Exclude Tests & E2E"
+# 1. Excludes automated test, E2E, demo, fixture, and qualification suites.
+# 2. Adds OVPT custom observation-mode query packs (`@problem.severity warning`,
+#    `@security-severity <= 5.0` — non-blocking under `ovpt-codeql-merge-gate`).
+name: "OVPT CodeQL Config — Exclude Tests & Custom Observation Packs"
+
+packs:
+  python:
+    - ovpt-production/ovpt-codeql-python
+  javascript:
+    - ovpt-production/ovpt-codeql-javascript
+  rust:
+    - ovpt-production/ovpt-codeql-rust
 
 paths-ignore:
   # Automated test, E2E, demo, fixture & qualification directories (root + nested)
