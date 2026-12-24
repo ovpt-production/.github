@@ -1,0 +1,55 @@
+# Pilot OVPT CodeQL configuration: test/E2E exclusion + OVPT custom observation-mode query packs.
+# Tested on pilot repositories before promoting `packs:` to `config/codeql-config.yml`.
+name: "OVPT CodeQL Config — Pilot (Exclude Tests + Custom Observation Packs)"
+
+packs:
+  python:
+    - ovpt-production/ovpt-codeql-python
+  javascript:
+    - ovpt-production/ovpt-codeql-javascript
+  rust:
+    - ovpt-production/ovpt-codeql-rust
+
+paths-ignore:
+  - "test/**"
+  - "**/test/**"
+  - "tests/**"
+  - "**/tests/**"
+  - "__tests__/**"
+  - "**/__tests__/**"
+  - "e2e/**"
+  - "**/e2e/**"
+  - "demos/**"
+  - "**/demos/**"
+  - "fixtures/**"
+  - "**/fixtures/**"
+  - "qualification/**"
+  - "**/qualification/**"
+  - "test_*.py"
+  - "**/test_*.py"
+  - "test-*.py"
+  - "**/test-*.py"
+  - "*_test.py"
+  - "**/*_test.py"
+  - "*_test.rs"
+  - "**/*_test.rs"
+  - "*.test.js"
+  - "**/*.test.js"
+  - "*.test.mjs"
+  - "**/*.test.mjs"
+  - "*.test.cjs"
+  - "**/*.test.cjs"
+  - "*.test.ts"
+  - "**/*.test.ts"
+  - "*.test.tsx"
+  - "**/*.test.tsx"
+  - "*.spec.js"
+  - "**/*.spec.js"
+  - "*.spec.mjs"
+  - "**/*.spec.mjs"
+  - "*.spec.cjs"
+  - "**/*.spec.cjs"
+  - "*.spec.ts"
+  - "**/*.spec.ts"
+  - "*.spec.tsx"
+  - "**/*.spec.tsx"

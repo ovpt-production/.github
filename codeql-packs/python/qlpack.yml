@@ -1,0 +1,9 @@
+name: ovpt-production/ovpt-codeql-python
+version: 0.1.0
+library: false
+groups:
+  - python
+  - ovpt
+defaultSuiteFile: ovpt-python.qls
+dependencies:
+  codeql/python-all: "*"

@@ -1,0 +1,9 @@
+name: ovpt-production/ovpt-codeql-rust
+version: 0.1.0
+library: false
+groups:
+  - rust
+  - ovpt
+defaultSuiteFile: ovpt-rust.qls
+dependencies:
+  codeql/rust-all: "*"
