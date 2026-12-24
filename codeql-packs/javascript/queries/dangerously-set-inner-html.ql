@@ -14,7 +14,7 @@
 
 import javascript
 
-from JSXAttribute attr
+from JsxAttribute attr
 where attr.getName() = "dangerouslySetInnerHTML"
 select attr,
   "OVPT Strict XSS Hygiene: avoid `dangerouslySetInnerHTML` in production React code; render structured JSX or sanitize explicitly."

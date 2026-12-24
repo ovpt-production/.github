@@ -16,7 +16,7 @@ import javascript
 
 from InvokeExpr inv
 where
-  inv instanceof DirectEval or
+  (inv instanceof CallExpr and inv.getCalleeName() = "eval") or
   (inv instanceof NewExpr and inv.getCalleeName() = "Function")
 select inv,
   "OVPT Strict CSP Hygiene: dynamic code evaluation (`eval` / `new Function`) is prohibited in production code."
