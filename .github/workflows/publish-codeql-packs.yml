@@ -1,0 +1,91 @@
+name: Validate & Publish OVPT CodeQL Query Packs
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'codeql-packs/**'
+      - 'config/codeql-config*.yml'
+      - '.github/workflows/publish-codeql-packs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'codeql-packs/**'
+      - '.github/workflows/publish-codeql-packs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-codeql-packs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-publish:
+    name: Compile, Verify & Publish OVPT CodeQL Packs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout .github
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate CodeQL CLI
+        id: codeql
+        run: |
+          set -euo pipefail
+          BIN="$(command -v codeql || true)"
+          if [[ -z "$BIN" ]]; then
+            BIN="$(find /opt/hostedtoolcache/CodeQL -maxdepth 4 -type f -name codeql 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+            echo "::error::CodeQL CLI not found on ubuntu-24.04 runner"
+            exit 1
+          fi
+          "$BIN" version
+          echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+
+      - name: Verify non-blocking metadata invariants & compile all OVPT QL packs
+        env:
+          CODEQL_BIN: ${{ steps.codeql.outputs.bin }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+          ql_files = sorted(pathlib.Path("codeql-packs").rglob("*.ql"))
+          assert ql_files, "No .ql files found"
+          for qf in ql_files:
+              txt = qf.read_text(encoding="utf-8")
+              assert "@problem.severity warning" in txt, f"{qf}: must use @problem.severity warning (non-blocking)"
+              m = re.search(r"@security-severity\s+([0-9.]+)", txt)
+              assert m and float(m.group(1)) < 7.0, f"{qf}: @security-severity must stay < 7.0 in observation mode"
+              print(f"  [OK] metadata non-blocking verified: {qf} (security-severity={m.group(1)})")
+          PY
+          for pack in codeql-packs/python codeql-packs/javascript codeql-packs/rust; do
+            echo "=== Installing dependencies & compiling $pack ==="
+            "$CODEQL_BIN" pack install "$pack"
+            "$CODEQL_BIN" query compile --search-path "$pack" "$pack"/queries/*.ql
+          done
+
+      - name: Publish OVPT CodeQL Packs to public GHCR (main push / dispatch only)
+        if: github.event_name != 'pull_request'
+        env:
+          CODEQL_BIN: ${{ steps.codeql.outputs.bin }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pack in codeql-packs/python codeql-packs/javascript codeql-packs/rust; do
+            name="$(awk '/^name:/{print $2}' "$pack/qlpack.yml")"
+            ver="$(awk '/^version:/{print $2}' "$pack/qlpack.yml")"
+            echo "=== Publishing ${name}@${ver} ==="
+            if ! "$CODEQL_BIN" pack publish --github-auth-stdin "$pack" <<< "$GITHUB_TOKEN" 2>&1 | tee "$RUNNER_TEMP/pub.log"; then
+              if grep -qiE "already exists|409|cannot overwrite" "$RUNNER_TEMP/pub.log"; then
+                echo "  [SKIP] ${name}@${ver} already published on GHCR"
+              else
+                exit 1
+              fi
+            fi
+          done

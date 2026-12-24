@@ -1,0 +1,9 @@
+name: ovpt-production/ovpt-codeql-javascript
+version: 0.1.0
+library: false
+groups:
+  - javascript
+  - ovpt
+defaultSuiteFile: ovpt-javascript.qls
+dependencies:
+  codeql/javascript-all: "*"
