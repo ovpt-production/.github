@@ -16,10 +16,10 @@
 import rust
 
 private predicate isTestAttribute(Attr a) {
-  a.getMeta().getPath().toAbbreviatedString() in ["test", "tokio::test", "async_std::test"]
+  a.getMeta().getMetaPath().toAbbreviatedString() in ["test", "tokio::test", "async_std::test"]
   or
-  a.getMeta().getPath().toAbbreviatedString() = "cfg" and
-  a.getMeta().getTokenTree().toString().regexpMatch(".*\\btest\\b.*")
+  a.getMeta().getMetaPath().toAbbreviatedString() = "cfg" and
+  a.getMeta().(TokenTreeMeta).getTokenTree().toString().regexpMatch(".*\\btest\\b.*")
 }
 
 private predicate isInsideTestCode(AstNode n) {
