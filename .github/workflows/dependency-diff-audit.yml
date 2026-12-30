@@ -1,0 +1,191 @@
+name: OVPT Reusable Supply-Chain Behavioral Diff Audit ($0)
+
+on:
+  workflow_call:
+    inputs:
+      is_public:
+        description: 'Set true for public repositories (fork-safe runner routing)'
+        type: boolean
+        required: false
+        default: false
+      runs_on_github_hosted:
+        description: 'Force ubuntu-24.04 (100% cloud, e.g. for Nubi, ai-guard, unleash)'
+        type: boolean
+        required: false
+        default: false
+      min_age_hours:
+        description: 'Minimum release age in hours before auto-merge is allowed (default 72h)'
+        type: number
+        required: false
+        default: 72
+      run_guarddog:
+        description: 'Run Datadog GuardDog Semgrep supply-chain scanner on changed npm/PyPI packages'
+        type: boolean
+        required: false
+        default: true
+      label_pr_on_review:
+        description: 'Add supply-chain-review-required label on PR when quarantine/escalation triggers'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dependency-diff-audit:
+    name: Supply-Chain Behavioral Diff Audit (72h + Capabilities + Provenance)
+    if: github.event_name == 'pull_request'
+    runs-on: >-
+      ${{
+        inputs.runs_on_github_hosted
+          && 'ubuntu-24.04'
+          || (inputs.is_public
+              && (vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04')
+              || (vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04'))
+      }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout caller repository (base + head history for diff)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout OVPT supply-chain auditor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ovpt-production/.github
+          ref: main
+          path: .ovpt-supply-chain
+          sparse-checkout: scripts/dependency_diff_audit.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run behavioral diff audit (72h quarantine, provenance, Rust/npm/PyPI capability diff)
+        id: audit
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MIN_AGE: ${{ inputs.min_age_hours }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [[ ",${PR_LABELS}," == *",urgent-cve-bypass,"* ]]; then
+            EXTRA+=(--urgent-cve-bypass)
+            echo "::notice::Label urgent-cve-bypass détecté : quarantaine temporelle 72h levée (signaux critiques toujours bloquants)."
+          fi
+          rc=0
+          python3 -B .ovpt-supply-chain/scripts/dependency_diff_audit.py \
+            --repo-root . \
+            --base-ref "$BASE_SHA" \
+            --head-ref "$HEAD_SHA" \
+            --min-age-hours "$MIN_AGE" \
+            --summary-out "$RUNNER_TEMP/sc-summary.md" \
+            --json-out "$RUNNER_TEMP/sc-report.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${EXTRA[@]}" || rc=$?
+          if [[ -f "$RUNNER_TEMP/sc-summary.md" ]]; then
+            cat "$RUNNER_TEMP/sc-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Run npm registry signature verification when package-lock.json changed
+        if: always() && steps.audit.outputs.changed_packages != '0'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if ! command -v npm >/dev/null 2>&1; then
+            echo "npm absent on runner — skipped"
+            exit 0
+          fi
+          while IFS= read -r lock; do
+            [[ -z "$lock" || ! -f "$lock" ]] && continue
+            dir="$(dirname "$lock")"
+            echo "=== npm audit signatures (${dir}) ==="
+            (cd "$dir" && npm audit signatures) || {
+              echo "::warning::npm audit signatures returned non-zero in ${dir}"
+            }
+          done < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -E '(^|/)package-lock\.json$' || true)
+
+      - name: Run Datadog GuardDog on newly added/upgraded npm & PyPI packages (optional)
+        if: always() && inputs.run_guarddog && steps.audit.outputs.changed_packages != '0'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - "$RUNNER_TEMP/sc-report.json" <<'PY' > "$RUNNER_TEMP/gd-targets.tsv"
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          seen = set()
+          for p in data.get("changed_packages") or []:
+              eco = p.get("ecosystem")
+              if eco in ("npm", "python"):
+                  k = (eco, p["name"], p["new_version"])
+                  if k not in seen:
+                      seen.add(k)
+                      print(f"{eco}\t{p['name']}\t{p['new_version']}")
+          PY
+          if [[ ! -s "$RUNNER_TEMP/gd-targets.tsv" ]]; then
+            echo "No changed npm/PyPI packages for GuardDog."
+            exit 0
+          fi
+          python3 -m venv "$RUNNER_TEMP/gd-venv"
+          "$RUNNER_TEMP/gd-venv/bin/pip" install --quiet --disable-pip-version-check "guarddog==2.5.1"
+          echo "### GuardDog Supply-Chain Malware Scan (changed packages)" >> "$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r eco pkg ver; do
+            gd_eco="$([[ "$eco" == "python" ]] && echo pypi || echo npm)"
+            echo "=== guarddog ${gd_eco} scan ${pkg}@${ver} ==="
+            "$RUNNER_TEMP/gd-venv/bin/guarddog" "$gd_eco" scan "$pkg" --version "$ver" --output-format=json > "$RUNNER_TEMP/gd-one.json" || true
+            issues="$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("issues",0))' "$RUNNER_TEMP/gd-one.json" 2>/dev/null || echo 0)"
+            echo "- \`${gd_eco}:${pkg}@${ver}\` : \`${issues}\` alerte(s) GuardDog" >> "$GITHUB_STEP_SUMMARY"
+          done < <(head -n 15 "$RUNNER_TEMP/gd-targets.tsv")
+
+      - name: Apply supply-chain-review-required label on PR when review is needed
+        if: >-
+          always() &&
+          inputs.label_pr_on_review &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          steps.audit.outputs.needs_review == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, urllib.error, urllib.request
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          num = os.environ["PR_NUMBER"]
+          tok = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {tok}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "ovpt-supply-chain-diff-audit",
+          }
+          def req(method, path, payload):
+              r = urllib.request.Request(f"{api}/{path}", data=json.dumps(payload).encode(), headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=15) as resp:
+                      return resp.status
+              except urllib.error.HTTPError as e:
+                  return e.code
+          req("POST", f"repos/{repo}/labels", {
+              "name": "supply-chain-review-required",
+              "color": "b60205",
+              "description": "Blocks auto-merge: dependency <72h quarantine or behavioral capability escalation",
+          })
+          st = req("POST", f"repos/{repo}/issues/{num}/labels", {"labels": ["supply-chain-review-required"]})
+          print(f"Applied label supply-chain-review-required to PR #{num} (HTTP {st})")
+          PY

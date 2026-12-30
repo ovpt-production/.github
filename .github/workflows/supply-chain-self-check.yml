@@ -1,0 +1,35 @@
+name: Supply-Chain Audit Self-Check
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/dependency_diff_audit.py'
+      - 'scripts/test_dependency_diff_audit.py'
+      - 'scripts/cloud_egress_guard.sh'
+      - 'templates/**'
+      - '.github/workflows/dependency-diff-audit.yml'
+      - '.github/workflows/supply-chain-self-check.yml'
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Supply-Chain Diff Auditor & CVE-Watch v2 Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run unit tests & syntax checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          if [[ -f templates/test_cve_watch.py ]]; then
+            python3 -B -m unittest discover -s templates -p 'test_*.py' -v
+          fi
+          bash -n scripts/cloud_egress_guard.sh
