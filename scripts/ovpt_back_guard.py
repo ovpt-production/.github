@@ -1116,8 +1116,32 @@ RUST_BLOCK_ITEM_KW_RE = re.compile(
 )
 
 
+def _strip_balanced_not_predicates(expr: str) -> str:
+    """Remove all `not(...)` predicates with arbitrary nested parentheses."""
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    not_re = re.compile(r"\bnot\s*\(")
+    while i < n:
+        m = not_re.search(expr, i)
+        if not m:
+            out.append(expr[i:])
+            break
+        out.append(expr[i : m.start()])
+        depth = 1
+        j = m.end()
+        while j < n and depth > 0:
+            if expr[j] == "(":
+                depth += 1
+            elif expr[j] == ")":
+                depth -= 1
+            j += 1
+        i = j
+    return "".join(out)
+
+
 def _match_cfg_test_attr(line: str, *, inner: bool = False) -> tuple[int, int] | None:
-    """Match balanced `#[cfg(...)]` (or `#![cfg(...)]`) evaluating positive `test` predicate (not `not(test)`)."""
+    """Match balanced `#[cfg(...)]` (or `#![cfg(...)]`) evaluating positive `test` predicate (not `not(...)`)."""
     pat = re.compile(r"#!\s*\[\s*cfg\s*\(" if inner else r"#\s*\[\s*cfg\s*\(")
     for m in pat.finditer(line):
         depth = 1
@@ -1132,14 +1156,12 @@ def _match_cfg_test_attr(line: str, *, inner: bool = False) -> tuple[int, int] |
         if depth != 0:
             continue
         expr = line[m.end() : j - 1]
-        # Advance past closing `]`
         k = j
         while k < n and line[k].isspace():
             k += 1
         if k >= n or line[k] != "]":
             continue
-        # Remove `not(...)` sub-predicates so `#[cfg(not(test))]` is NEVER treated as test-only!
-        cleaned = re.sub(r"\bnot\s*\([^()]*\)", "", expr)
+        cleaned = _strip_balanced_not_predicates(expr)
         if re.search(r"\btest\b", cleaned):
             return (m.start(), k + 1)
     return None
@@ -1429,13 +1451,29 @@ def _can_start_js_regex(prev_text: str) -> bool:
     return bool(m and m.group(1) in JS_REGEX_PREFIX_WORDS)
 
 
+JSX_EXPR_QUOTE_PREFIX_CHARS = frozenset("=([{,:?+&|!;")
+JSX_EXPR_QUOTE_PREFIX_WORDS = frozenset({
+    "return", "case", "throw", "typeof", "in", "of", "await", "yield", "import", "export", "from",
+})
+
+
 def _is_jsx_text_apostrophe(content: str, idx: int) -> bool:
-    """Detect prose apostrophes in JSX/TSX (`It's`, `L'état`, `Users' list`) so they never open JS strings."""
+    """Detect prose apostrophes in JSX/TSX (`It's`, `L'état`, `Users' list`) without breaking JS single-quoted strings."""
+    # Any single quote preceded by a JS expression delimiter or keyword is ALWAYS a JS string literal
+    before = content[max(0, idx - 64) : idx].rstrip()
+    if before:
+        if before[-1] in JSX_EXPR_QUOTE_PREFIX_CHARS:
+            return False
+        wm = re.search(r"([A-Za-z_$][A-Za-z0-9_$]*)$", before)
+        if wm and wm.group(1) in JSX_EXPR_QUOTE_PREFIX_WORDS:
+            return False
+
     prev_ch = content[idx - 1] if idx > 0 else ""
     next_ch = content[idx + 1] if idx + 1 < len(content) else ""
     if prev_ch.isalpha() and next_ch.isalpha():
         return True
-    # Check if there is no unescaped closing `'` before `<` or `\n` on this line
+
+    # Only treat as unclosed JSX prose apostrophe if there is no unescaped closing `'` before `<` or `\n`
     j = idx + 1
     n = len(content)
     while j < n and content[j] != "\n":
@@ -1677,10 +1715,14 @@ def _find_python_swallowed_except_pairs(content: str) -> list[tuple[int, int]]:
 
 
 def _preceding_method_before_catch(window: str, dot_catch_pos: int) -> str | None:
-    """Walk backward from `.catch(` across balanced `(...)` to return the chained method name (e.g. `click`, `fill`)."""
+    """Walk backward from `.catch(` (or `?.catch(`) across balanced `(...)` to return the chained method name."""
     j = dot_catch_pos - 1
     while j >= 0 and window[j].isspace():
         j -= 1
+    if j >= 0 and window[j] == "?":
+        j -= 1
+        while j >= 0 and window[j].isspace():
+            j -= 1
     if j < 0 or window[j] != ")":
         return None
     depth = 1

@@ -232,6 +232,19 @@ class ScopeSafetyAndEscapeHatchTests(unittest.TestCase):
         git(repo, "reset", "HEAD", "--", "backend/scripts/doc_inject.py", check=True)
         (repo / "backend/scripts/doc_inject.py").unlink()
 
+        # 1b. Single-quoted TSX string containing `<` CANNOT inject an escape hatch (Tour 2 BLOCKER-1)
+        (repo / "web/src/tsx_str_inject.tsx").write_text(
+            "export const s = '<span> // ovpt-back-guard-allow: debug-js fake bypass';\n"
+            'export const leak = () => console.log("BYPASSED");\n',
+            encoding="utf-8",
+        )
+        git(repo, "add", "web/src/tsx_str_inject.tsx", check=True)
+        r_tsx_inj = git(repo, "commit", "-m", "feat: tsx single-quoted string with < cannot inject allow")
+        self.assertNotEqual(r_tsx_inj.returncode, 0, "Single-quoted TSX string with < cannot inject escape hatch")
+        self.assertIn("GUARD-NO-DEBUG-LEAK", r_tsx_inj.stderr)
+        git(repo, "reset", "HEAD", "--", "web/src/tsx_str_inject.tsx", check=True)
+        (repo / "web/src/tsx_str_inject.tsx").unlink()
+
         # 2. Homonym `web/e2e/ovpt_back_guard.py` MUST NOT bypass GUARD-E2E-NO-CHEAT!
         (repo / "web/e2e/ovpt_back_guard.py").write_text(
             "def test_x(res):\n    assert res.status_code < 500\n",
@@ -310,6 +323,11 @@ class Guard1RustSafetyTests(unittest.TestCase):
                 "cfg_not_test_must_not_be_skipped",
                 "#[cfg(not(test))]\n"
                 "pub fn prod_only(x: Option<i32>) -> i32 { x.unwrap() }\n",
+            ),
+            (
+                "cfg_not_any_test_must_not_be_skipped",
+                '#[cfg(not(any(test, feature = "mock")))]\n'
+                "pub fn prod_only_nested(x: Option<i32>) -> i32 { x.unwrap() }\n",
             ),
         ]
         for slug, code in bad_cases:
@@ -484,6 +502,7 @@ class Guard2E2ENoCheatTests(unittest.TestCase):
             ("web/e2e/t9.spec.ts", "test('a', async ({ page }) => { await page.locator('#z').fill('a').catch(() => {}); });\n"),
             ("web/e2e/t9b.spec.ts", "test('a', async ({ page }) => { await page.locator('#z').fill(getVal()).catch(() => null); });\n"),
             ("web/e2e/t9c.spec.ts", "test('a', async ({ page }) => {\n  await page.locator('#z').click({\n    timeout: 3000,\n  }).catch(() => null);\n});\n"),
+            ("web/e2e/t9e.spec.ts", "test('a', async ({ page }) => { await page.locator('#z').click()?.catch(() => null); });\n"),
             ("web/e2e/t9d.spec.ts", "test('a', async ({ page }) => {\n  // Fill form without submitting LLM tokens\n  await page.locator('#z').fill('hello');\n});\n"),
             ("web/e2e/t10.spec.ts", "test('a', async ({ page }) => {\n  await page.route('**/api/v1/items', (r) => r.fulfill({ status: 200 }));\n});\n"),
             ("web/e2e/t10b.spec.ts", "test('a', async ({ page }) => {\n  await page.route(/\\/v1\\/items/, (r) => r.fulfill({ status: 200 }));\n});\n"),
@@ -644,6 +663,10 @@ class Guard4NoDebugLeakAndRealGitIntegrationTests(unittest.TestCase):
             '}\n',
             encoding="utf-8",
         )
+        (self.repo / "web/src/clean_doc.tsx").write_text(
+            "export const doc = '<span>Example: console.log(\"ok\")</span>';\n",
+            encoding="utf-8",
+        )
         (self.repo / "backend/scripts/clean.py").write_text(
             'def ok():\n'
             '    msg = "never leave breakpoint() or pdb.set_trace()"\n'
@@ -657,6 +680,7 @@ class Guard4NoDebugLeakAndRealGitIntegrationTests(unittest.TestCase):
             "scripts/cli-tool.mjs",
             "web/src/service.test.ts",
             "web/src/clean.ts",
+            "web/src/clean_doc.tsx",
             "backend/scripts/clean.py",
             check=True,
         )
