@@ -1,0 +1,314 @@
+name: OVPT Reusable Code Quality, Zero Dead Code & Anti-Legacy Gate ($0)
+
+on:
+  workflow_call:
+    inputs:
+      is_public:
+        description: 'Set true for public OSS repositories (fork-safe runner routing)'
+        type: boolean
+        required: false
+        default: false
+      runs_on:
+        description: 'Optional runner override (e.g. ubuntu-24.04); empty uses OVPT CI_RUNS_ON routing'
+        type: string
+        required: false
+        default: ''
+      has_rust:
+        description: 'Enable G1 Rust dead-code clippy, allow-policy & cargo-machete checks'
+        type: boolean
+        required: false
+        default: false
+      has_frontend:
+        description: 'Enable G2 Frontend TS/TSX dead-code, tsc --noEmit, i18n parity & E2E checks'
+        type: boolean
+        required: false
+        default: false
+      has_python:
+        description: 'Enable G3 Python/Shell ruff, shellcheck & tracked junk checks'
+        type: boolean
+        required: false
+        default: false
+      has_sql:
+        description: 'Enable G4 Pre-GA Clean-Slate SQL discipline (controlled by vars.PRE_GA_CLEAN_SLATE)'
+        type: boolean
+        required: false
+        default: false
+      is_oss_quickstart:
+        description: 'Enable G5 positive Open-Source Quick Start gate (README <-> Makefile <-> .env.example <-> compose)'
+        type: boolean
+        required: false
+        default: false
+      strict_ratchet:
+        description: 'Fail on stock warnings in addition to PR diff and ratchet ceiling regressions'
+        type: boolean
+        required: false
+        default: false
+      rust_workdir:
+        description: 'Optional Rust workspace directory (auto-detects . or backend when empty)'
+        type: string
+        required: false
+        default: ''
+      frontend_workdir:
+        description: 'Optional frontend workspace directory (auto-detects web/front/apps/web/apps/gui-renderer)'
+        type: string
+        required: false
+        default: ''
+      run_cargo_clippy:
+        description: 'Run cargo clippy dead-code/unused warnings-as-errors gate when has_rust=true'
+        type: boolean
+        required: false
+        default: true
+      run_tsc:
+        description: 'Run tsc --noEmit check when has_frontend=true'
+        type: boolean
+        required: false
+        default: true
+      dry_run:
+        description: 'Emit report and Job Summary without failing the workflow (onboarding calibration)'
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      status:
+        description: 'Overall gate status (PASS | WARN | FAIL)'
+        value: ${{ jobs.code-quality-hygiene.outputs.status }}
+      dead_code_allows:
+        description: 'Count of unjustified Rust #[allow(dead_code|unused*)] attributes'
+        value: ${{ jobs.code-quality-hygiene.outputs.dead_code_allows }}
+      unused_deps:
+        description: 'Count of unused Cargo dependencies reported by cargo-machete (-1 if skipped)'
+        value: ${{ jobs.code-quality-hygiene.outputs.unused_deps }}
+      migrations_count:
+        description: 'Count of SQL migration files under migrations/'
+        value: ${{ jobs.code-quality-hygiene.outputs.migrations_count }}
+      god_files_gt_800:
+        description: 'Count of non-test source files exceeding 800 lines'
+        value: ${{ jobs.code-quality-hygiene.outputs.god_files_gt_800 }}
+      oss_quickstart_status:
+        description: 'OSS Quick Start status (PASS | FAIL | N/A)'
+        value: ${{ jobs.code-quality-hygiene.outputs.oss_quickstart_status }}
+
+permissions:
+  contents: read
+
+jobs:
+  code-quality-hygiene:
+    name: Code Quality, Zero Dead Code & Anti-Legacy Gate (G1..G6)
+    runs-on: >-
+      ${{
+        inputs.runs_on != ''
+          && inputs.runs_on
+          || (inputs.is_public
+              && (vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04')
+              || (vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04'))
+      }}
+    timeout-minutes: 20
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+      dead_code_allows: ${{ steps.gate.outputs.dead_code_allows }}
+      unused_deps: ${{ steps.gate.outputs.unused_deps }}
+      migrations_count: ${{ steps.gate.outputs.migrations_count }}
+      god_files_gt_800: ${{ steps.gate.outputs.god_files_gt_800 }}
+      oss_quickstart_status: ${{ steps.gate.outputs.oss_quickstart_status }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+      PRE_GA_CLEAN_SLATE: ${{ vars.PRE_GA_CLEAN_SLATE || 'true' }}
+    steps:
+      - name: Checkout caller repository (full history for PR diff)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout OVPT M327 hygiene gate engine
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ovpt-production/.github
+          ref: main
+          path: .ovpt-quality
+          sparse-checkout: |
+            scripts/code_quality_hygiene_gate.py
+            scripts/hygiene
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Ensure pinned static analyzers (offline NAS pre-installed / SHA-256 verified Cloud fallback)
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          NEED_RUST: ${{ inputs.has_rust }}
+          NEED_PY: ${{ inputs.has_python }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/ovpt-quality-bins"
+          mkdir -p "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          export PATH="$BIN_DIR:$PATH"
+
+          install_cloud_pinned() {
+            local name="$1" url="$2" sha="$3"
+            if command -v "$name" >/dev/null 2>&1; then
+              return 0
+            fi
+            if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+              echo "::error::Missing pre-installed NAS binary /usr/local/bin/${name} (M317 forbids ad-hoc downloads on NAS)"
+              exit 1
+            fi
+            local w
+            w="$(mktemp -d "${RUNNER_TEMP}/${name}.XXXXXX")"
+            curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$w/a.tgz"
+            [[ "$(sha256sum "$w/a.tgz" | awk '{print $1}')" == "$sha" ]]
+            tar -xzf "$w/a.tgz" -C "$w"
+            local bin
+            bin="$(find "$w" -type f -name "$name" | head -n 1)"
+            install -m 0755 "$bin" "$BIN_DIR/$name"
+            rm -rf "$w"
+          }
+
+          if [[ "$NEED_RUST" == "true" ]]; then
+            install_cloud_pinned cargo-machete \
+              "https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz" \
+              "785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5"
+          fi
+          if [[ "$NEED_PY" == "true" ]]; then
+            install_cloud_pinned ruff \
+              "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-unknown-linux-musl.tar.gz" \
+              "fdd7fac9ac7658db5c045c6683438e08e3f524f9bad68ed7e898b96e3915b96e"
+            install_cloud_pinned shellcheck \
+              "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.gz" \
+              "11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e"
+          fi
+
+      - name: Run OVPT M327 Static Hygiene Gate (G1..G6 + Ratchet)
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || 'HEAD' }}
+          HAS_RUST: ${{ inputs.has_rust }}
+          HAS_FRONTEND: ${{ inputs.has_frontend }}
+          HAS_PYTHON: ${{ inputs.has_python }}
+          HAS_SQL: ${{ inputs.has_sql }}
+          IS_OSS_QUICKSTART: ${{ inputs.is_oss_quickstart }}
+          STRICT_RATCHET: ${{ inputs.strict_ratchet }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          MODE="full"
+          EXTRA=(--run-external-tools)
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            MODE="pr-diff"
+            EXTRA+=(--base-ref "$PR_BASE_SHA" --head-ref "$PR_HEAD_SHA")
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            EXTRA+=(--dry-run)
+          fi
+
+          CMD=(
+            python3 -B .ovpt-quality/scripts/code_quality_hygiene_gate.py
+            --repo-root .
+            --mode "$MODE"
+            --has-rust "$HAS_RUST"
+            --has-frontend "$HAS_FRONTEND"
+            --has-python "$HAS_PYTHON"
+            --has-sql "$HAS_SQL"
+            --is-oss-quickstart "$IS_OSS_QUICKSTART"
+            --pre-ga-clean-slate "$PRE_GA_CLEAN_SLATE"
+            --strict-ratchet "$STRICT_RATCHET"
+            --json-out "$RUNNER_TEMP/hygiene-report.json"
+            --summary-out "$RUNNER_TEMP/hygiene-summary.md"
+            --github-output "$GITHUB_OUTPUT"
+            "${EXTRA[@]}"
+          )
+
+          rc=0
+          if [[ -x /usr/local/bin/ovpt-net-isolated && "$IS_OSS_QUICKSTART" != "true" ]]; then
+            /usr/local/bin/ovpt-net-isolated "${CMD[@]}" || rc=$?
+          else
+            "${CMD[@]}" || rc=$?
+          fi
+          if [[ -f "$RUNNER_TEMP/hygiene-summary.md" ]]; then
+            cat "$RUNNER_TEMP/hygiene-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: G1 — Cargo Clippy Dead-Code & Unused Lint Gate
+        if: ${{ inputs.has_rust && inputs.run_cargo_clippy }}
+        shell: bash
+        env:
+          RUST_WORKDIR: ${{ inputs.rust_workdir }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "::warning::cargo absent on runner — G1 clippy skipped"
+            exit 0
+          fi
+          TARGET_DIR="$RUST_WORKDIR"
+          if [[ -z "$TARGET_DIR" ]]; then
+            if [[ -f Cargo.toml ]]; then
+              TARGET_DIR="."
+            elif [[ -f backend/Cargo.toml ]]; then
+              TARGET_DIR="backend"
+            fi
+          fi
+          if [[ -z "$TARGET_DIR" || ! -f "${TARGET_DIR}/Cargo.toml" ]]; then
+            echo "No single workspace Cargo.toml detected — skipping workspace clippy step."
+            exit 0
+          fi
+          echo "=== G1 cargo clippy dead-code gate (${TARGET_DIR}) ==="
+          rc=0
+          (
+            cd "$TARGET_DIR"
+            cargo clippy --workspace --all-targets -- \
+              -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code
+          ) || rc=$?
+          if [[ "$rc" -ne 0 && "$DRY_RUN" != "true" ]]; then
+            exit "$rc"
+          fi
+
+      - name: G2 — TypeScript Strict Typecheck (tsc --noEmit)
+        if: ${{ inputs.has_frontend && inputs.run_tsc }}
+        shell: bash
+        env:
+          FRONTEND_WORKDIR: ${{ inputs.frontend_workdir }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if ! command -v node >/dev/null 2>&1; then
+            echo "::warning::node absent on runner — G2 tsc --noEmit skipped"
+            exit 0
+          fi
+          CANDIDATES=()
+          if [[ -n "$FRONTEND_WORKDIR" ]]; then
+            CANDIDATES+=("$FRONTEND_WORKDIR")
+          else
+            for d in web front apps/web apps/gui-renderer .; do
+              if [[ -f "${d}/tsconfig.json" && -f "${d}/package.json" ]]; then
+                CANDIDATES+=("$d")
+              fi
+            done
+          fi
+          for d in "${CANDIDATES[@]}"; do
+            [[ -f "${d}/tsconfig.json" ]] || continue
+            echo "=== G2 tsc --noEmit (${d}) ==="
+            rc=0
+            (
+              cd "$d"
+              if [[ -x node_modules/.bin/tsc ]]; then
+                ./node_modules/.bin/tsc --noEmit
+              elif [[ -f package-lock.json ]]; then
+                npm ci --ignore-scripts --no-audit --no-fund
+                ./node_modules/.bin/tsc --noEmit
+              elif [[ -f pnpm-lock.yaml ]] && command -v pnpm >/dev/null 2>&1; then
+                pnpm install --frozen-lockfile --ignore-scripts
+                ./node_modules/.bin/tsc --noEmit
+              fi
+            ) || rc=$?
+            if [[ "$rc" -ne 0 && "$DRY_RUN" != "true" ]]; then
+              exit "$rc"
+            fi
+          done
