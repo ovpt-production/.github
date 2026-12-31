@@ -118,6 +118,8 @@ class RepoContext:
     pre_ga_clean_slate: bool = True
     strict_ratchet: bool = False
     run_external_tools: bool = False
+    base_ref: str = ""
+    head_ref: str = "HEAD"
     _text_cache: dict[str, str | None] = field(default_factory=dict, repr=False)
 
     @property

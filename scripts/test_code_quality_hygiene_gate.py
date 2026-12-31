@@ -264,6 +264,196 @@ class CodeQualityHygieneGateTests(unittest.TestCase):
             self.assertEqual(gate.main(["--repo-root", str(root), "--mode", "pr-diff", "--base-ref", base, "--head-ref", head]), 1)
             self.assertEqual(gate.main(["--repo-root", str(root), "--mode", "pr-diff", "--base-ref", base, "--head-ref", head, "--dry-run"]), 0)
 
+    def test_g8_front_guard_pr_diff_red_green_mutation_and_has_frontend_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            base = _commit_files(
+                root,
+                {
+                    "web/src/styles/ovpt-v2/tokens.css": (
+                        ":root {\n"
+                        "  --ovpt-canvas: #F8FAFC;\n"
+                        "  --ovpt-text-primary: #0F172A;\n"
+                        "  --ovpt-accent: #0F172A;\n"
+                        "  --ovpt-brand-volt: #E2FA66;\n"
+                        "}\n"
+                    ),
+                    "web/src/i18n/locales/fr.json": json.dumps({"common.save": "Enregistrer"}, ensure_ascii=False) + "\n",
+                    "web/src/i18n/locales/en.json": json.dumps({"common.save": "Save"}, ensure_ascii=False) + "\n",
+                    "web/src/App.tsx": (
+                        'export function App({ t }: { t: (k: string) => string }) {\n'
+                        '  return <main data-testid="app-main"><button data-testid="save-btn" type="button">{t("common.save")}</button></main>;\n'
+                        '}\n'
+                    ),
+                },
+                "base clean front g8",
+            )
+
+            # GREEN: clean PR diff passes G8; has_frontend=False skips G8
+            clean_head = _commit_files(
+                root,
+                {
+                    "web/src/Panel.tsx": (
+                        'export function Panel({ t }: { t: (k: string) => string }) {\n'
+                        '  return <section data-testid="panel-root"><button data-testid="panel-save-btn" type="button">{t("common.save")}</button></section>;\n'
+                        '}\n'
+                    ),
+                },
+                "green front pr",
+            )
+            green = gate.run_hygiene_gate(root, mode="pr-diff", base_ref=base, head_ref=clean_head, has_frontend=True)
+            g8_green = next(g for g in green["gates"] if g["gate"] == "G8")
+            self.assertEqual(g8_green["status"], "PASS", g8_green)
+            self.assertEqual(green["summary_metrics"]["front_guard_violations"], 0)
+
+            skipped = gate.run_hygiene_gate(root, mode="pr-diff", base_ref=base, head_ref=clean_head, has_frontend=False)
+            g8_skip = next(g for g in skipped["gates"] if g["gate"] == "G8")
+            self.assertEqual(g8_skip["status"], "SKIPPED")
+
+            # MUTATION (RED): simulates local `--no-verify` bypass caught server-side by G8
+            mut_head = _commit_files(
+                root,
+                {
+                    "web/src/Dirty.tsx": (
+                        'export function Dirty({ t }: { t: (k: string) => string }) {\n'
+                        '  return (\n'
+                        '    <div className="bg-[#3b82f6]">\n'
+                        '      <font>Raw</font>\n'
+                        '      <button onClick={() => alert("x")}>{t("missing.key")}</button>\n'
+                        '    </div>\n'
+                        '  );\n'
+                        '}\n'
+                    ),
+                    "web/src/i18n/locales/fr.json": json.dumps({"common.save": "Enregistrer", "bad.lbl": "TODO traduire"}, ensure_ascii=False) + "\n",
+                    "web/src/i18n/locales/en.json": json.dumps({"common.save": "Save", "bad.lbl": "Clean label"}, ensure_ascii=False) + "\n",
+                },
+                "mutation dirty front bypassed locally",
+            )
+            red = gate.run_hygiene_gate(root, mode="pr-diff", base_ref=clean_head, head_ref=mut_head, has_frontend=True)
+            self.assertEqual(red["status"], "FAIL")
+            g8_red = next(g for g in red["gates"] if g["gate"] == "G8")
+            self.assertEqual(g8_red["status"], "FAIL")
+            g8_rules = {f["rule"] for f in g8_red["findings"] if f["severity"] == "error"}
+            for expected in ("GUARD-TESTID", "GUARD-RAW-HTML", "GUARD-OVPT-COLORS", "GUARD-I18N"):
+                self.assertIn(expected, g8_rules, f"G8 missing {expected} in {g8_rules}")
+
+            # RESTORED (GREEN)
+            restored_head = _commit_files(
+                root,
+                {
+                    "web/src/Dirty.tsx": (
+                        'export function Dirty({ t }: { t: (k: string) => string }) {\n'
+                        '  return <div data-testid="clean-box"><button data-testid="clean-save-btn" type="button">{t("common.save")}</button></div>;\n'
+                        '}\n'
+                    ),
+                    "web/src/i18n/locales/fr.json": json.dumps({"common.save": "Enregistrer", "bad.lbl": "Libellé propre"}, ensure_ascii=False) + "\n",
+                },
+                "restored clean front",
+            )
+            restored = gate.run_hygiene_gate(root, mode="pr-diff", base_ref=clean_head, head_ref=restored_head, has_frontend=True)
+            g8_restored = next(g for g in restored["gates"] if g["gate"] == "G8")
+            self.assertEqual(g8_restored["status"], "PASS", g8_restored)
+
+    def test_g9_back_guard_pr_diff_red_green_mutation_and_pre_ga_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            base = _commit_files(
+                root,
+                {
+                    "src/lib.rs": "pub fn ok(v: Option<i32>) -> i32 { v.unwrap_or(0) }\n",
+                    "migrations/001_init.sql": "CREATE TABLE items (id UUID PRIMARY KEY);\n",
+                    "web/src/api.ts": "export const ping = () => fetch('/api/health');\n",
+                    "web/e2e/live.spec.ts": "test('ok', async ({ page }) => { await expect(page.getByTestId('x')).toBeVisible(); });\n",
+                    "backend/job.py": "def run(x: int) -> int:\n    return x + 1\n",
+                },
+                "base clean back g9",
+            )
+
+            # GREEN: Rust cfg(test) unwrap + baseline SQL edit stay PASS
+            clean_head = _commit_files(
+                root,
+                {
+                    "src/lib.rs": (
+                        "pub fn ok(v: Option<i32>) -> i32 { v.unwrap_or(0) }\n"
+                        "#[cfg(test)]\n"
+                        "mod tests {\n"
+                        "    #[test]\n"
+                        "    fn t() { assert_eq!(Some(1).unwrap(), 1); }\n"
+                        "}\n"
+                    ),
+                    "migrations/001_init.sql": "CREATE TABLE items (id UUID PRIMARY KEY, label TEXT);\n",
+                },
+                "green back pr",
+            )
+            green = gate.run_hygiene_gate(
+                root,
+                mode="pr-diff",
+                base_ref=base,
+                head_ref=clean_head,
+                has_rust=True,
+                has_sql=True,
+                has_python=True,
+                pre_ga_clean_slate=True,
+            )
+            g9_green = next(g for g in green["gates"] if g["gate"] == "G9")
+            self.assertEqual(g9_green["status"], "PASS", g9_green)
+            self.assertEqual(green["summary_metrics"]["back_guard_violations"], 0)
+
+            # MUTATION (RED): simulates local `--no-verify` bypass across all 4 G9 guards
+            mut_head = _commit_files(
+                root,
+                {
+                    "src/bad.rs": "#[allow(dead_code)]\npub fn crash(v: Option<i32>) -> i32 { v.unwrap() }\n",
+                    "web/e2e/cheat.spec.ts": (
+                        "test('cheat', async ({ page }) => {\n"
+                        "  await page.route('**/api/v1/items', (r) => r.fulfill({ status: 200 }));\n"
+                        "  expect(res.status() < 500).toBeTruthy();\n"
+                        "  if (await page.locator('#a').isVisible().catch(() => false)) {}\n"
+                        "});\n"
+                    ),
+                    "migrations/002_incremental.sql": "CREATE TABLE legacy (id INT);\n",
+                    "web/src/leak.ts": "export const leak = () => { console.log('oops'); debugger; };\n",
+                    "backend/leak.py": "def dbg():\n    breakpoint()\n",
+                },
+                "mutation dirty back bypassed locally",
+            )
+            red = gate.run_hygiene_gate(
+                root,
+                mode="pr-diff",
+                base_ref=clean_head,
+                head_ref=mut_head,
+                has_rust=True,
+                has_frontend=True,
+                has_python=True,
+                has_sql=True,
+                pre_ga_clean_slate=True,
+            )
+            self.assertEqual(red["status"], "FAIL")
+            g9_red = next(g for g in red["gates"] if g["gate"] == "G9")
+            self.assertEqual(g9_red["status"], "FAIL")
+            g9_rules = {f["rule"] for f in g9_red["findings"] if f["severity"] == "error"}
+            for expected in ("GUARD-RUST-SAFETY", "GUARD-E2E-NO-CHEAT", "GUARD-PRE-GA-SQL", "GUARD-NO-DEBUG-LEAK"):
+                self.assertIn(expected, g9_rules, f"G9 missing {expected} in {g9_rules}")
+
+            # PRE_GA_CLEAN_SLATE=false switches off GUARD-PRE-GA-SQL cleanly on migration-only PR
+            ga_mig_head = _commit_files(
+                root,
+                {"migrations/003_ga_only.sql": "CREATE TABLE ga_ok (id INT);\n"},
+                "ga migration",
+            )
+            ga_res = gate.run_hygiene_gate(
+                root,
+                mode="pr-diff",
+                base_ref=mut_head,
+                head_ref=ga_mig_head,
+                has_sql=True,
+                pre_ga_clean_slate=False,
+            )
+            g9_ga = next(g for g in ga_res["gates"] if g["gate"] == "G9")
+            self.assertEqual(g9_ga["status"], "PASS", g9_ga)
+
 
 if __name__ == "__main__":
     unittest.main()
