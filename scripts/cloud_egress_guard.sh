@@ -11,10 +11,6 @@ set -euo pipefail
 
 CMD="${1:-report}"
 PREFIX="OVPT-EGRESS:"
-ALLOW_CIDRS_DEFAULT=(
-  "127.0.0.0/8"
-  "168.63.129.16/32"  # Azure Wireserver DNS on GitHub-hosted runners
-)
 
 if [[ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]]; then
   echo "cloud_egress_guard: skipped (non-github-hosted runner; host egress sentinel handles self-hosted runners)."
