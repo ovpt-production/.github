@@ -90,7 +90,7 @@ def _check_e2e_anti_complacency(ctx: RepoContext, res: GateResult) -> int:
     for rel in files:
         if is_skipped_path(rel) or not is_e2e_path(rel):
             continue
-        if rel.endswith("test_code_quality_hygiene_gate.py"):
+        if rel.endswith(("test_code_quality_hygiene_gate.py", "gate_frontend_e2e.py")):
             continue
         text = ctx.read_text(rel)
         if text is None:
