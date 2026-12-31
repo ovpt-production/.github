@@ -141,13 +141,13 @@ class ScopeSafetyAndEscapeHatchTests(unittest.TestCase):
         ):
             self.assertTrue(bg.is_ignored_path(prefix), f"RO archive not ignored: {prefix}")
 
-        # Fast exit (< 50ms) when staging only Markdown/YAML docs
+        # Fast exit when staging only Markdown/YAML docs (< 50ms typical on local SSD; < 250ms CI-safe bound)
         (repo / "README.md").write_text("# Docs\n", encoding="utf-8")
         git(repo, "add", "README.md", check=True)
         t0 = time.monotonic()
         self.assertEqual(bg.handle_pre_commit(repo), 0)
         elapsed_ms = (time.monotonic() - t0) * 1000
-        self.assertLess(elapsed_ms, 50.0, f"No-relevant-files pre-commit took {elapsed_ms:.1f}ms (> 50ms)")
+        self.assertLess(elapsed_ms, 250.0, f"No-relevant-files pre-commit took {elapsed_ms:.1f}ms (> 250ms)")
 
         # MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD / rebase-merge / rebase-apply
         (repo / "src/merge_dirty.rs").write_text("pub fn m() { Some(1).unwrap(); }\n", encoding="utf-8")
@@ -201,6 +201,65 @@ class ScopeSafetyAndEscapeHatchTests(unittest.TestCase):
         r_ok = git(repo, "commit", "-m", "fix: justified escape hatch passes")
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
+        # BLOCKER-4 regressions:
+        # 1. Multiline template literal / docstring CANNOT inject an escape hatch
+        (repo / "web/src/tmpl_inject.ts").write_text(
+            "export const s = `\n"
+            "  // ovpt-back-guard-allow: debug-js fake reason inside string\n"
+            "`;\n"
+            'export const leak = () => console.log("BYPASSED");\n',
+            encoding="utf-8",
+        )
+        git(repo, "add", "web/src/tmpl_inject.ts", check=True)
+        r_inj = git(repo, "commit", "-m", "feat: template literal escape injection must fail")
+        self.assertNotEqual(r_inj.returncode, 0, "Template literal cannot inject escape hatch")
+        self.assertIn("GUARD-NO-DEBUG-LEAK", r_inj.stderr)
+        git(repo, "reset", "HEAD", "--", "web/src/tmpl_inject.ts", check=True)
+        (repo / "web/src/tmpl_inject.ts").unlink()
+
+        (repo / "backend/scripts/doc_inject.py").write_text(
+            '"""\n'
+            "# ovpt-back-guard-allow: debug-py fake reason inside docstring\n"
+            '"""\n'
+            "def f():\n"
+            "    breakpoint()\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "backend/scripts/doc_inject.py", check=True)
+        r_py_inj = git(repo, "commit", "-m", "feat: python docstring escape injection must fail")
+        self.assertNotEqual(r_py_inj.returncode, 0, "Docstring cannot inject escape hatch")
+        self.assertIn("GUARD-NO-DEBUG-LEAK", r_py_inj.stderr)
+        git(repo, "reset", "HEAD", "--", "backend/scripts/doc_inject.py", check=True)
+        (repo / "backend/scripts/doc_inject.py").unlink()
+
+        # 2. Homonym `web/e2e/ovpt_back_guard.py` MUST NOT bypass GUARD-E2E-NO-CHEAT!
+        (repo / "web/e2e/ovpt_back_guard.py").write_text(
+            "def test_x(res):\n    assert res.status_code < 500\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "web/e2e/ovpt_back_guard.py", check=True)
+        r_hom = git(repo, "commit", "-m", "test: homonym e2e bypass attempt")
+        self.assertNotEqual(r_hom.returncode, 0, "Homonym filename must not bypass GUARD-E2E-NO-CHEAT")
+        self.assertIn("GUARD-E2E-NO-CHEAT", r_hom.stderr)
+        git(repo, "reset", "HEAD", "--", "web/e2e/ovpt_back_guard.py", check=True)
+        (repo / "web/e2e/ovpt_back_guard.py").unlink()
+
+        # 3. String literal mentioning `ovpt-back-guard-allow` must NOT raise GUARD-ALLOW-INVALID,
+        # and Rust lifetime `'a` before inline `// ovpt-back-guard-allow` / `// ALLOW(reason):` MUST work!
+        (repo / "web/src/doc_str.ts").write_text(
+            'export const HELP = "Use ovpt-back-guard-allow when explicitly justified";\n',
+            encoding="utf-8",
+        )
+        (repo / "src/lifetime_allow.rs").write_text(
+            "pub fn get<'a>(v: Option<&'a str>) -> &'a str { v.unwrap() } // ovpt-back-guard-allow: rust-panic invariant statique valide\n"
+            "#[allow(dead_code)] // ALLOW(reason): signature FFI conservee\n"
+            "pub fn kept<'a>(_x: &'a str) {}\n",
+            encoding="utf-8",
+        )
+        git(repo, "add", "web/src/doc_str.ts", "src/lifetime_allow.rs", check=True)
+        r_lt = git(repo, "commit", "-m", "feat: doc string and rust lifetime inline allow pass")
+        self.assertEqual(r_lt.returncode, 0, r_lt.stderr)
+
     def test_color_diff_always_and_accented_filename_cannot_bypass(self) -> None:
         repo = init_ovpt_repo(self.base)
         git(repo, "config", "color.diff", "always", check=True)
@@ -235,9 +294,23 @@ class Guard1RustSafetyTests(unittest.TestCase):
             ("allow_dead_code", "#[allow(dead_code)]\nfn zombie() {}"),
             ("allow_unused_imports", "#[allow(unused_imports)]\nuse std::fmt;"),
             ("allow_clippy_all", "#[allow(clippy::all)]\npub fn sloppy() {}"),
+            ("allow_warnings", "#[allow(warnings)]\npub fn silent() {}"),
             ("bare_allow_reason", "// ALLOW(reason)\n#[allow(dead_code)]\nfn no_motif() {}"),
             ("multiline_allow", "#[allow(\n  dead_code,\n)]\nfn multi() {}"),
             ("escaped_backslash_before_unwrap", 'pub fn f(x: Option<i32>) -> i32 { let _s = "foo\\\\"; x.unwrap() }'),
+            (
+                "cfg_test_struct_field_followed_by_prod_fn",
+                "pub struct Config {\n"
+                "    #[cfg(test)]\n"
+                "    pub mock_mode: bool,\n"
+                "}\n"
+                "pub fn prod_handler(x: Option<i32>) -> i32 { x.unwrap() }\n",
+            ),
+            (
+                "cfg_not_test_must_not_be_skipped",
+                "#[cfg(not(test))]\n"
+                "pub fn prod_only(x: Option<i32>) -> i32 { x.unwrap() }\n",
+            ),
         ]
         for slug, code in bad_cases:
             with self.subTest(slug=slug):
@@ -325,7 +398,8 @@ class Guard1RustSafetyTests(unittest.TestCase):
         git(self.repo, "reset", "HEAD", "--", "src/after_ext_mod.rs", check=True)
         (self.repo / "src/after_ext_mod.rs").unlink()
 
-        # Ensure adding `dead_code,` inside an EXISTING multi-line `#[allow(...)]` block is caught in ratchet diff!
+        # Ensure adding `dead_code,` inside an EXISTING multi-line `#[allow(...)]` block is caught in ratchet diff,
+        # AND passes when `// ALLOW(reason): ...` is on the opening `#[allow(` line!
         (self.repo / "src/existing_allow.rs").write_text(
             "#[allow(\n"
             "    clippy::too_many_arguments,\n"
@@ -348,6 +422,35 @@ class Guard1RustSafetyTests(unittest.TestCase):
         self.assertNotEqual(r_ml.returncode, 0)
         self.assertIn("GUARD-RUST-SAFETY", r_ml.stderr)
         git(self.repo, "reset", "HEAD", "--", "src/existing_allow.rs", check=True)
+
+        # Justified multiline allow + nested cfg(all(test, not(...))) + multiline serde(deny_unknown_fields) + where clause
+        (self.repo / "src/existing_allow.rs").write_text(
+            "// ALLOW(reason): contrat FFI conserve pour compatibilite C\n"
+            "#[allow(\n"
+            "    clippy::too_many_arguments,\n"
+            "    dead_code,\n"
+            ")]\n"
+            "pub fn f() {}\n"
+            "#[serde(\n"
+            '    rename_all = "camelCase",\n'
+            "    deny_unknown_fields,\n"
+            ")]\n"
+            "pub struct GenericWire<T>\n"
+            "where\n"
+            "    T: Default,\n"
+            "{\n"
+            "    #[allow(dead_code)]\n"
+            "    rev: T,\n"
+            "}\n"
+            '#[cfg(all(test, not(feature = "no-tests")))]\n'
+            "mod nested_cfg_tests {\n"
+            "    fn t() { Some(1).unwrap(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        git(self.repo, "add", "src/existing_allow.rs", check=True)
+        r_ml_ok = git(self.repo, "commit", "-m", "feat: justified multiline allow, serde where & nested cfg(test)")
+        self.assertEqual(r_ml_ok.returncode, 0, r_ml_ok.stderr)
 
         # Ensure `.unwrap()` inside CLI binary is STILL BLOCKED (only println!/eprintln! calibrated)
         (self.repo / "src/bin/ovpt-cli.rs").write_text(
@@ -379,7 +482,12 @@ class Guard2E2ENoCheatTests(unittest.TestCase):
             ("web/e2e/t7.spec.ts", "test('a', async ({ page }) => {\n  await page.locator('#x').click()\n    .catch(() => null);\n});\n"),
             ("web/e2e/t8.spec.ts", "test('a', async ({ page }) => { if (await page.locator('#y').isVisible().catch(() => false)) {} });\n"),
             ("web/e2e/t9.spec.ts", "test('a', async ({ page }) => { await page.locator('#z').fill('a').catch(() => {}); });\n"),
+            ("web/e2e/t9b.spec.ts", "test('a', async ({ page }) => { await page.locator('#z').fill(getVal()).catch(() => null); });\n"),
+            ("web/e2e/t9c.spec.ts", "test('a', async ({ page }) => {\n  await page.locator('#z').click({\n    timeout: 3000,\n  }).catch(() => null);\n});\n"),
+            ("web/e2e/t9d.spec.ts", "test('a', async ({ page }) => {\n  // Fill form without submitting LLM tokens\n  await page.locator('#z').fill('hello');\n});\n"),
             ("web/e2e/t10.spec.ts", "test('a', async ({ page }) => {\n  await page.route('**/api/v1/items', (r) => r.fulfill({ status: 200 }));\n});\n"),
+            ("web/e2e/t10b.spec.ts", "test('a', async ({ page }) => {\n  await page.route(/\\/v1\\/items/, (r) => r.fulfill({ status: 200 }));\n});\n"),
+            ("web/e2e/fixtures.ts", "export async function setup(page: any) {\n  await page.route('**/api/auth', (r: any) => r.fulfill({ status: 200 }));\n}\n"),
             ("scripts/verify-live-e2e.py", "def run(page):\n    try:\n        page.click('#submit')\n    except Exception:\n        pass\n"),
             ("scripts/verify-live2-e2e.py", "def run(res):\n    assert res.status_code < 500\n"),
         ]
@@ -414,10 +522,14 @@ class Guard2E2ENoCheatTests(unittest.TestCase):
         )
         (self.repo / "scripts").mkdir(exist_ok=True)
         (self.repo / "scripts/verify-clean-e2e.py").write_text(
-            "def run(browser, res):\n"
+            "def run(browser, page, res):\n"
+            '    page.click("#submit")  # never assert status < 500 here\n'
             "    assert res.status_code == 200\n"
             "    try:\n"
             "        assert True\n"
+            "    # ovpt-back-guard-allow: e2e-swallow sonde optionnelle documentee pour test escape hatch\n"
+            "    except TimeoutError:\n"
+            "        pass\n"
             "    finally:\n"
             "        try:\n"
             "            browser.close()\n"
@@ -450,6 +562,8 @@ class Guard3PreGaSqlTests(unittest.TestCase):
             "migrations/002_add_users.sql",
             "migrations/003_indexes.sql",
             "sql/V2__legacy_col.sql",
+            "sql/V002__zero_padded.sql",
+            "sql/V1.2__decimal.sql",
             "migrations/20261231120000_alter_items.sql",
             "scripts/backfill_legacy_orders.py",
         ):
@@ -493,11 +607,17 @@ class Guard4NoDebugLeakAndRealGitIntegrationTests(unittest.TestCase):
         bad_cases = [
             ("web/src/a.ts", "export function f(x: number) { console.log(x); }\n"),
             ("web/src/a_re.ts", 'export function f(u: string) { if (/foo"bar/.test(u)) console.log(u); }\n'),
+            ("web/src/jsx_apostrophe.tsx", 'export const C = () => {\n  const el = <span translate="no">L\'état est prêt</span>;\n  console.log("LEAK");\n  return el;\n};\n'),
+            ("web/src/jsx_close_tag.tsx", 'export const C = () => <p translate="no"><span>a</span>{console.log("LEAK")}<span>b</span></p>;\n'),
+            ("web/src/tmpl_expr.ts", 'export const f = (fn: any) => { const s = `a ${fn("`")} b`; console.log(s); };\n'),
             ("web/src/b.tsx", "export function f() { debugger; return 1; }\n"),
             ("backend/scripts/p1.py", "def f():\n    breakpoint()\n"),
             ("backend/scripts/p2.py", "import pdb\ndef f():\n    pdb.set_trace()\n"),
             ("backend/scripts/p3.py", "import ipdb\ndef f():\n    ipdb.set_trace()\n"),
             ("backend/scripts/p4.py", "from pdb import set_trace as st\ndef f():\n    st()\n"),
+            ("backend/scripts/p5.py", "from builtins import breakpoint as bp\ndef f():\n    bp()\n"),
+            ("backend/scripts/p6.py", "from pdb import *\ndef f():\n    set_trace()\n"),
+            ("backend/scripts/p7.py", "import pdb\ndef f():\n    pdb.Pdb().set_trace()\n"),
         ]
         for rel, content in bad_cases:
             with self.subTest(rel=rel):

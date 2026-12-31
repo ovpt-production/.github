@@ -748,8 +748,8 @@ def parse_escape_hatches(
             continue
         rule_tok = m.group(1).strip().lower()
         rest = m.group(2)
-        # Cut strictly at the FIRST comment closer (`*/}`, `*/`, `-->`) on this line
-        closer_m = re.search(r"(?:\*/\s*\}|\*/|-->)", rest)
+        # Cut strictly at the FIRST comment closer (`*/}`, `*/`, `-->`, `--!>`) on this line
+        closer_m = re.search(r"(?:\*/\s*\}|\*/|--!?>)", rest)
         if closer_m:
             rest = rest[: closer_m.start()]
         rest_clean = re.sub(r"^[\s:–—-]+", "", rest).strip()
@@ -1764,7 +1764,7 @@ def check_guard_raw_html(
             continue
         if POPUP_DECL_RE.search(line_txt):
             continue
-        no_strings = re.sub(r"""(['"`])(?:\\.|(?!\1).)*\1""", '""', line_txt)
+        no_strings = re.sub(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`""", '""', line_txt)
         m = NATIVE_POPUP_RE.search(no_strings)
         if m:
             # Skip TypeScript method signatures (`confirm(msg: string): Promise<boolean>`)

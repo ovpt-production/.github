@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
 
-from .models import GateResult, RepoContext
+from .models import GIT_SAFE_CONFIG, GateResult, RepoContext
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -23,6 +24,46 @@ def _load_back_guard():
     import ovpt_back_guard as bg
 
     return bg
+
+
+def _git_name_status_z(repo_root: Path, base_ref: str, head_ref: str) -> bytes:
+    proc = subprocess.run(
+        [
+            "git",
+            *GIT_SAFE_CONFIG,
+            "-C",
+            str(repo_root),
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--name-status",
+            "--diff-filter=ACMR",
+            "-z",
+            f"{base_ref}...{head_ref}",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        proc = subprocess.run(
+            [
+                "git",
+                *GIT_SAFE_CONFIG,
+                "-C",
+                str(repo_root),
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--name-status",
+                "--diff-filter=ACMR",
+                "-z",
+                base_ref,
+                head_ref,
+            ],
+            capture_output=True,
+            check=False,
+        )
+    return proc.stdout if proc.returncode == 0 else b""
 
 
 def _git_diff_u0(run_git_fn, repo_root: Path, base_ref: str, head_ref: str, files: list[str]) -> str:
@@ -146,14 +187,16 @@ def run_g9_back_guard(ctx: RepoContext, enabled: bool) -> GateResult:
         return res
 
     if ctx.mode == "pr-diff" and ctx.base_ref:
-        relevant = sorted({bg.normalize_rel(f) for f in ctx.changed_files if bg.is_relevant_file(f)})
+        raw_ns = _git_name_status_z(ctx.root, ctx.base_ref, ctx.head_ref or "HEAD")
+        changed_all, added_or_renamed = bg.parse_name_status_z(raw_ns)
+        relevant = sorted({bg.normalize_rel(f) for f in changed_all if bg.is_relevant_file(f)})
         if not relevant:
             res.metrics = {"back_guard_enabled": True, "back_guard_files": 0, "back_guard_violations": 0}
             return res.finalize()
 
         diff_txt = _git_diff_u0(bg.run_git, ctx.root, ctx.base_ref, ctx.head_ref or "HEAD", relevant)
         diffs = bg.parse_unified_diff(diff_txt)
-        added_norm = {bg.normalize_rel(f) for f in ctx.added_files}
+        added_norm = {bg.normalize_rel(f) for f in (added_or_renamed | ctx.added_files)}
         loader = _make_ref_loader(
             ctx,
             bg._batch_read_git_blobs,

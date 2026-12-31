@@ -169,9 +169,17 @@ def has_allow_comment(lines: list[str], line_idx: int) -> bool:
     return False
 
 
+GIT_SAFE_CONFIG: tuple[str, ...] = (
+    "-c", "color.diff=false",
+    "-c", "color.ui=false",
+    "-c", "core.quotePath=false",
+    "-c", "diff.noprefix=false",
+)
+
+
 def git_tracked_files(root: Path) -> list[str]:
     proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z"],
+        ["git", *GIT_SAFE_CONFIG, "-C", str(root), "ls-files", "-z"],
         capture_output=True,
         check=False,
     )
@@ -195,31 +203,72 @@ def collect_git_diff(root: Path, base_ref: str, head_ref: str) -> tuple[set[str]
     added_lines: dict[str, dict[int, str]] = {}
 
     name_proc = subprocess.run(
-        ["git", "-C", str(root), "diff", "--name-status", "--diff-filter=AMCR", f"{base_ref}...{head_ref}"],
+        [
+            "git",
+            *GIT_SAFE_CONFIG,
+            "-C",
+            str(root),
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--name-status",
+            "--diff-filter=ACMR",
+            "-z",
+            f"{base_ref}...{head_ref}",
+        ],
         capture_output=True,
-        text=True,
         check=False,
     )
     if name_proc.returncode != 0:
         name_proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-status", "--diff-filter=AMCR", base_ref, head_ref],
+            [
+                "git",
+                *GIT_SAFE_CONFIG,
+                "-C",
+                str(root),
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--name-status",
+                "--diff-filter=ACMR",
+                "-z",
+                base_ref,
+                head_ref,
+            ],
             capture_output=True,
-            text=True,
             check=False,
         )
-    for raw in name_proc.stdout.splitlines():
-        parts = raw.split("\t")
-        if len(parts) < 2:
-            continue
-        status = parts[0]
-        rel = parts[-1].strip()
-        if status.startswith("A"):
-            added_files.add(rel)
-        elif status.startswith(("M", "R", "C")):
-            modified_files.add(rel)
+    tokens = [t.decode("utf-8", errors="replace") for t in name_proc.stdout.split(b"\0") if t]
+    ti = 0
+    while ti < len(tokens):
+        status = tokens[ti]
+        ti += 1
+        if status.startswith(("R", "C")):
+            if ti + 1 < len(tokens):
+                modified_files.add(tokens[ti + 1].strip())
+                ti += 2
+            else:
+                break
+        elif ti < len(tokens):
+            rel = tokens[ti].strip()
+            ti += 1
+            if status.startswith("A"):
+                added_files.add(rel)
+            elif status.startswith("M"):
+                modified_files.add(rel)
 
     diff_proc = subprocess.run(
-        ["git", "-C", str(root), "diff", "--unified=0", "--no-color", f"{base_ref}...{head_ref}"],
+        [
+            "git",
+            *GIT_SAFE_CONFIG,
+            "-C",
+            str(root),
+            "diff",
+            "--no-ext-diff",
+            "--unified=0",
+            "--no-color",
+            f"{base_ref}...{head_ref}",
+        ],
         capture_output=True,
         text=True,
         errors="replace",
@@ -227,7 +276,18 @@ def collect_git_diff(root: Path, base_ref: str, head_ref: str) -> tuple[set[str]
     )
     if diff_proc.returncode != 0:
         diff_proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--unified=0", "--no-color", base_ref, head_ref],
+            [
+                "git",
+                *GIT_SAFE_CONFIG,
+                "-C",
+                str(root),
+                "diff",
+                "--no-ext-diff",
+                "--unified=0",
+                "--no-color",
+                base_ref,
+                head_ref,
+            ],
             capture_output=True,
             text=True,
             errors="replace",

@@ -31,6 +31,7 @@ def _init_git_repo(root: Path) -> None:
     _git(root, "init", "-b", "main")
     _git(root, "config", "user.email", "ci-test@ovpt.test")
     _git(root, "config", "user.name", "OVPT Test")
+    _git(root, "config", "core.hooksPath", "/dev/null")
 
 
 def _commit_files(root: Path, files: dict[str, str], msg: str) -> str:
@@ -453,6 +454,84 @@ class CodeQualityHygieneGateTests(unittest.TestCase):
             )
             g9_ga = next(g for g in ga_res["gates"] if g["gate"] == "G9")
             self.assertEqual(g9_ga["status"], "PASS", g9_ga)
+
+    def test_g8_g9_ci_parity_testid_rename_utf8_accents_git_mv_and_nubi_isolation(self) -> None:
+        # 1. Silent `data-testid` rename + UTF-8 accented paths + `git mv` SQL migration in CI PR diff
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            _git(root, "config", "core.quotePath", "true")
+            base = _commit_files(
+                root,
+                {
+                    "web/src/i18n/locales/fr.json": json.dumps({"common.save": "Enregistrer"}, ensure_ascii=False) + "\n",
+                    "web/src/i18n/locales/en.json": json.dumps({"common.save": "Save"}, ensure_ascii=False) + "\n",
+                    "web/src/App.tsx": (
+                        'export function App({ t }: { t: (k: string) => string }) {\n'
+                        '  return <button data-testid="existing-save-btn" type="button">{t("common.save")}</button>;\n'
+                        '}\n'
+                    ),
+                    "migrations/draft.sql": "CREATE TABLE draft (id INT);\n",
+                },
+                "base parity",
+            )
+            # Rename testid silently + add UTF-8 accented dirty Front/Rust files + `git mv` draft.sql -> 002_données.sql
+            (root / "web/src/App.tsx").write_text(
+                'export function App({ t }: { t: (k: string) => string }) {\n'
+                '  return <button data-testid="renamed-save-btn" type="button">{t("common.save")}</button>;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "web/src/Paramètres.tsx").write_text(
+                'export const P = ({ t }: any) => <button>{t("common.save")}</button>;\n',
+                encoding="utf-8",
+            )
+            (root / "src").mkdir(parents=True, exist_ok=True)
+            (root / "src/paramètres.rs").write_text("pub fn bad() { Some(1).unwrap(); }\n", encoding="utf-8")
+            _git(root, "mv", "migrations/draft.sql", "migrations/002_données.sql")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "mutation rename + utf8 accents")
+            head = _git(root, "rev-parse", "HEAD")
+
+            res = gate.run_hygiene_gate(
+                root,
+                mode="pr-diff",
+                base_ref=base,
+                head_ref=head,
+                has_rust=True,
+                has_frontend=True,
+                has_sql=True,
+                pre_ga_clean_slate=True,
+            )
+            self.assertEqual(res["status"], "FAIL")
+            g8 = next(g for g in res["gates"] if g["gate"] == "G8")
+            g9 = next(g for g in res["gates"] if g["gate"] == "G9")
+            g8_paths = {f["path"] for f in g8["findings"]}
+            g8_msgs = " ".join(f["message"] for f in g8["findings"])
+            self.assertIn("web/src/Paramètres.tsx", g8_paths, g8)
+            self.assertIn("existing-save-btn", g8_msgs, g8)
+            g9_by_rule = {(f["rule"], f["path"]) for f in g9["findings"]}
+            self.assertIn(("GUARD-RUST-SAFETY", "src/paramètres.rs"), g9_by_rule, g9)
+            self.assertIn(("GUARD-PRE-GA-SQL", "migrations/002_données.sql"), g9_by_rule, g9)
+
+        # 2. Strict `nubi` isolation on G8 & G9
+        with tempfile.TemporaryDirectory() as td:
+            nubi_root = Path(td) / "nubi"
+            nubi_root.mkdir()
+            _init_git_repo(nubi_root)
+            _git(nubi_root, "remote", "add", "origin", "https://github.com/ovpt-production/nubi.git")
+            b = _commit_files(nubi_root, {"README.md": "# nubi\n"}, "init nubi")
+            h = _commit_files(
+                nubi_root,
+                {
+                    "web/src/Dirty.tsx": 'export const D = () => <button onClick={() => alert("x")}>Raw</button>;\n',
+                    "src/dirty.rs": "pub fn crash() { Some(1).unwrap(); }\n",
+                },
+                "dirty nubi",
+            )
+            nubi_res = gate.run_hygiene_gate(nubi_root, mode="pr-diff", base_ref=b, head_ref=h, has_frontend=True, has_rust=True)
+            self.assertEqual(next(g for g in nubi_res["gates"] if g["gate"] == "G8")["status"], "SKIPPED")
+            self.assertEqual(next(g for g in nubi_res["gates"] if g["gate"] == "G9")["status"], "SKIPPED")
 
 
 if __name__ == "__main__":

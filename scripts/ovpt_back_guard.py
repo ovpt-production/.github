@@ -37,12 +37,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import tokenize
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,19 +139,28 @@ E2E_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 E2E_CONFIG_FILE_RE = re.compile(r"(?:^|/)playwright[^/]*\.config\.[a-z0-9]+$", re.IGNORECASE)
-E2E_GUARD_SELF_FILES = frozenset({
-    "gate_frontend_e2e.py",
-    "gate_front_back_guards.py",
-    "ovpt_back_guard.py",
-    "test_ovpt_back_guard.py",
-    "test_code_quality_hygiene_gate.py",
+E2E_GUARD_SELF_PATHS = frozenset({
+    "scripts/hygiene/gate_frontend_e2e.py",
+    "scripts/hygiene/gate_front_back_guards.py",
+    "scripts/git-hooks/ovpt_back_guard.py",
+    "scripts/git-hooks/test_ovpt_back_guard.py",
+    "scripts/ovpt_back_guard.py",
+    "scripts/test_ovpt_back_guard.py",
+    "scripts/test_code_quality_hygiene_gate.py",
+})
+ESCAPE_SELF_PATHS = frozenset({
+    "scripts/git-hooks/ovpt_back_guard.py",
+    "scripts/git-hooks/test_ovpt_back_guard.py",
+    "scripts/ovpt_back_guard.py",
+    "scripts/test_ovpt_back_guard.py",
 })
 E2E_MOCKED_SUITE_RE = re.compile(
     r"(?:^|/)ci[-_]e2e[-_]mocked/"
     r"|(?:^|/)mock-[^/]+\.spec\.(?:ts|tsx|js|jsx|mjs|cjs)$"
     r"|\.ci-(?:hermetic|e2e)\.(?:test|spec)\."
     r"|(?:^|/)[^/]*hermetic[^/]*\.(?:spec|test)\."
-    r"|(?:^|/)fixtures?[^/]*\.(?:ts|js|mjs|py)$",
+    r"|(?:^|/)mock[-_]fixtures?[^/]*\.(?:ts|js|mjs|py)$"
+    r"|(?:^|/)mocks/",
     re.IGNORECASE,
 )
 
@@ -161,7 +172,8 @@ TEST_OR_FIXTURE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 INCREMENTAL_MIGRATION_SQL_RE = re.compile(
-    r"(?:^|/)(?:0*(?:[2-9]|[1-9][0-9]+)[_-][^/]*\.sql|V(?:[2-9]|[1-9][0-9]+)__[^/]*\.sql)$"
+    r"(?:^|/)(?:0*(?:[2-9]|[1-9][0-9]+)[_-][^/]*\.sql|"
+    r"V(?:0*(?:[2-9]|[1-9][0-9]+)|0*[1-9][0-9]*[._][0-9]+)__[^/]*\.sql)$"
     r"|(?:^|/)migrations/(?:[^/]+/)*[0-9]{8,}[_-][^/]*\.sql$",
     re.IGNORECASE,
 )
@@ -235,6 +247,7 @@ RUST_FORBIDDEN_ALLOW_TOKENS = frozenset({
     "unused_qualifications",
     "unreachable_code",
     "clippy::all",
+    "warnings",
 })
 RUST_PANIC_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -288,22 +301,19 @@ E2E_STATUS_LT_500_RE = re.compile(
 )
 E2E_STATUS_TO_BE_LT_500_RE = re.compile(r"\.toBeLessThan\s*\(\s*500\s*\)")
 E2E_SAFE_CLICK_RE = re.compile(r"\b(?:_?safe_?click|safeClick)\s*\(")
-E2E_INLINE_ACTION_CATCH_RE = re.compile(
-    r"\.(?:click|dblclick|isVisible|isEnabled|isChecked|fill|type|press|check|uncheck|selectOption|waitFor|focus|hover|tap)"
-    r"\s*\([^)]*\)\s*\.catch\s*\("
-)
-E2E_CHAINED_ACTION_TAIL_RE = re.compile(
-    r"\.(?:click|dblclick|isVisible|isEnabled|isChecked|fill|type|press|check|uncheck|selectOption|waitFor|focus|hover|tap)"
-    r"\s*\([^)]*\)\s*$"
-)
-E2E_LINE_START_CATCH_RE = re.compile(r"^\s*\.catch\s*\(")
+E2E_SWALLOW_METHODS = frozenset({
+    "click", "dblclick", "isvisible", "isenabled", "ischecked",
+    "fill", "type", "press", "check", "uncheck", "selectoption",
+    "waitfor", "focus", "hover", "tap",
+})
+E2E_CATCH_CALL_RE = re.compile(r"\.\s*catch\s*\(")
 E2E_SKIP_SUBMIT_RE = re.compile(r"without\s+submitting|skipping\s+submit|dry[- ]?run\s+submit", re.IGNORECASE)
-E2E_PY_ONELINE_EXCEPT_PASS_RE = re.compile(r"^\s*except\b[^:]*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
+E2E_PY_ONELINE_EXCEPT_PASS_RE = re.compile(r"^\s*except\*?\b[^:]*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 E2E_PAGE_ROUTE_RE = re.compile(r"\b(?:page|context)\s*\.\s*route\s*\(")
 E2E_API_ROUTE_TARGET_RE = re.compile(
     r"""['"`][^'"`]*(?:/api(?:/|\b)|/v[12](?:/|\b)|/graphql\b|\*\*/api|\*\*/v[12])[^'"`]*['"`]"""
-    r"|/\\?\/api\\?\/"
-    r"|\broute\s*\.\s*fulfill\s*\(",
+    r"|/\\?/(?:api|v[12]|graphql|auth|oidc)(?:\\?/|\b)"
+    r"|\.\s*fulfill\s*\(",
     re.IGNORECASE,
 )
 
@@ -375,51 +385,68 @@ def _path_has_nubi(path: Path) -> bool:
     return False
 
 
-def is_nubi_repo(repo_root: Path) -> bool:
-    """Strict isolation: NEVER read or block any `nubi` repository (path, common-dir, or any remote)."""
+def _inspect_repo_git_meta(repo_root: Path) -> tuple[bool, bool, bool]:
+    """Return (is_nubi, is_ovpt, merge_or_rebase) in 2 git calls instead of 4."""
     if _path_has_nubi(repo_root):
-        return True
-    common = run_git(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common.returncode == 0 and common.stdout.strip():
-        if _path_has_nubi(Path(common.stdout.strip())):
-            return True
+        return True, False, False
+
+    rp = run_git(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+    git_dir: Path | None = None
+    if rp.returncode == 0:
+        rp_lines = [ln.strip() for ln in rp.stdout.splitlines() if ln.strip()]
+        if rp_lines and _path_has_nubi(Path(rp_lines[0])):
+            return True, False, False
+        if len(rp_lines) >= 2:
+            git_dir = Path(rp_lines[1])
+        elif rp_lines:
+            git_dir = Path(rp_lines[0])
+
     remotes = run_git(repo_root, "remote", "-v")
+    origin_url = ""
     if remotes.returncode == 0:
         for line in remotes.stdout.splitlines():
             parts = line.split()
             if len(parts) < 2:
                 continue
+            rname = parts[0].strip()
             url = parts[1].strip().lower().rstrip("/")
             repo_name = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1].removesuffix(".git")
-            if repo_name == "nubi" or repo_name.startswith(("nubi-", "nubi_")):
-                return True
-            if "/nubi" in url or ":nubi" in url:
-                return True
-    return False
+            if repo_name == "nubi" or repo_name.startswith(("nubi-", "nubi_")) or "/nubi" in url or ":nubi" in url:
+                return True, False, False
+            if rname == "origin" and not origin_url:
+                origin_url = url
+
+    if os.environ.get("OVPT_BACK_GUARD_FORCE") == "1":
+        is_ovpt = True
+    elif origin_url:
+        is_ovpt = "ovpt-production/" in origin_url or "ovpt-production:" in origin_url
+    else:
+        is_ovpt = repo_root.name.lower() in OVPT_REPO_NAMES
+
+    in_merge = bool(
+        git_dir
+        and any(
+            (git_dir / marker).exists()
+            for marker in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply")
+        )
+    )
+    return False, is_ovpt, in_merge
+
+
+def is_nubi_repo(repo_root: Path) -> bool:
+    """Strict isolation: NEVER read or block any `nubi` repository (path, common-dir, or any remote)."""
+    nubi, _, _ = _inspect_repo_git_meta(repo_root)
+    return nubi
 
 
 def is_ovpt_repo(repo_root: Path) -> bool:
-    if is_nubi_repo(repo_root):
-        return False
-    if os.environ.get("OVPT_BACK_GUARD_FORCE") == "1":
-        return True
-    proc = run_git(repo_root, "remote", "get-url", "origin")
-    if proc.returncode == 0 and proc.stdout.strip():
-        url = proc.stdout.strip().lower().rstrip("/")
-        return "ovpt-production/" in url or "ovpt-production:" in url
-    return repo_root.name.lower() in OVPT_REPO_NAMES
+    nubi, ovpt, _ = _inspect_repo_git_meta(repo_root)
+    return (not nubi) and ovpt
 
 
 def is_merge_or_rebase_in_progress(repo_root: Path) -> bool:
-    proc = run_git(repo_root, "rev-parse", "--git-dir")
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return False
-    raw = Path(proc.stdout.strip())
-    git_dir = raw if raw.is_absolute() else (repo_root / raw)
-    return any(
-        (git_dir / marker).exists()
-        for marker in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply")
-    )
+    _, _, in_merge = _inspect_repo_git_meta(repo_root)
+    return in_merge
 
 
 def normalize_rel(path: str) -> str:
@@ -473,7 +500,7 @@ def is_e2e_file(rel_path: str) -> bool:
     norm = normalize_rel(rel_path)
     if is_ignored_path(norm) or E2E_CONFIG_FILE_RE.search(norm):
         return False
-    if Path(norm).name in E2E_GUARD_SELF_FILES:
+    if norm in E2E_GUARD_SELF_PATHS:
         return False
     return bool(E2E_FILE_RE.search(norm))
 
@@ -605,19 +632,245 @@ def _batch_read_git_blobs(repo_root: Path, specs: list[str]) -> dict[str, str | 
 # ---------------------------------------------------------------------------
 
 
+def _extract_python_comments(content: str) -> list[tuple[int, str]]:
+    comments: list[tuple[int, str]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(content).readline):
+            if tok.type == tokenize.COMMENT:
+                comments.append((tok.start[0], tok.string))
+        return comments
+    except (tokenize.TokenError, IndentationError):
+        pass
+    for lineno, raw in enumerate(content.splitlines(), start=1):
+        idx = _find_unquoted_hash(raw)
+        if idx is not None:
+            comments.append((lineno, raw[idx:]))
+    return comments
+
+
+def _find_unquoted_hash(line: str) -> int | None:
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is None:
+            if ch == "#":
+                return i
+            if ch in ('"', "'"):
+                quote = ch
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 1
+            elif ch == quote:
+                quote = None
+        i += 1
+    return None
+
+
+def _strip_python_comments(content: str) -> list[str]:
+    """Strip real `#` comments from Python while preserving string literals (including `#id` selectors)."""
+    lines = content.splitlines()
+    try:
+        comment_cols: dict[int, int] = {}
+        for tok in tokenize.generate_tokens(io.StringIO(content).readline):
+            if tok.type == tokenize.COMMENT:
+                comment_cols.setdefault(tok.start[0], tok.start[1])
+        out: list[str] = []
+        for idx, raw in enumerate(lines, start=1):
+            col = comment_cols.get(idx)
+            out.append(raw[:col] if col is not None else raw)
+        return out
+    except (tokenize.TokenError, IndentationError):
+        out = []
+        for raw in lines:
+            col = _find_unquoted_hash(raw)
+            out.append(raw[:col] if col is not None else raw)
+        return out
+
+
+def _extract_rust_comments(content: str) -> list[tuple[int, str]]:
+    comments: list[tuple[int, str]] = []
+    i = 0
+    n = len(content)
+    lineno = 1
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if ch == "\n":
+            lineno += 1
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            start = i
+            while i < n and content[i] != "\n":
+                i += 1
+            comments.append((lineno, content[start:i]))
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            seg_start = i
+            seg_line = lineno
+            i += 2
+            while i < n and depth > 0:
+                c2 = content[i]
+                n2 = content[i + 1] if i + 1 < n else ""
+                if c2 == "/" and n2 == "*":
+                    depth += 1
+                    i += 2
+                elif c2 == "*" and n2 == "/":
+                    depth -= 1
+                    i += 2
+                elif c2 == "\n":
+                    comments.append((seg_line, content[seg_start:i]))
+                    lineno += 1
+                    i += 1
+                    seg_start = i
+                    seg_line = lineno
+                else:
+                    i += 1
+            comments.append((seg_line, content[seg_start:i]))
+            continue
+        if ch in ("r", "b", "c"):
+            raw_end = _match_rust_raw_string(content, i)
+            if raw_end is not None:
+                lineno += content.count("\n", i, raw_end)
+                i = raw_end
+                continue
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            i += 2 if ch != '"' else 1
+            while i < n:
+                sc = content[i]
+                if sc == "\\" and i + 1 < n:
+                    if content[i + 1] == "\n":
+                        lineno += 1
+                    i += 2
+                    continue
+                if sc == "\n":
+                    lineno += 1
+                elif sc == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            char_end = _match_rust_char_literal(content, i)
+            if char_end is not None:
+                i = char_end
+                continue
+        i += 1
+    return comments
+
+
+def _extract_sql_comments(content: str) -> list[tuple[int, str]]:
+    comments: list[tuple[int, str]] = []
+    i = 0
+    n = len(content)
+    lineno = 1
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if ch == "\n":
+            lineno += 1
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            start = i
+            while i < n and content[i] != "\n":
+                i += 1
+            comments.append((lineno, content[start:i]))
+            continue
+        if ch == "/" and nxt == "*":
+            seg_start = i
+            seg_line = lineno
+            i += 2
+            while i < n:
+                if content[i] == "*" and i + 1 < n and content[i + 1] == "/":
+                    i += 2
+                    break
+                if content[i] == "\n":
+                    comments.append((seg_line, content[seg_start:i]))
+                    lineno += 1
+                    i += 1
+                    seg_start = i
+                    seg_line = lineno
+                else:
+                    i += 1
+            comments.append((seg_line, content[seg_start:i]))
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if content[i] == "'" and i + 1 < n and content[i + 1] == "'":
+                    i += 2
+                    continue
+                if content[i] == "\n":
+                    lineno += 1
+                elif content[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return comments
+
+
+def _extract_comments_for_file(rel_path: str, content: str) -> tuple[list[tuple[int, str]], list[str]]:
+    """Return ([(lineno, comment_text), ...], code_only_lines_with_strings_blanked)."""
+    ext = Path(rel_path).suffix.lower()
+    if ext == ".py":
+        return _extract_python_comments(content), _strip_python_comments_and_strings(content)
+    if ext == ".rs":
+        return _extract_rust_comments(content), strip_rust_comments_and_strings(content)
+    if ext == ".sql":
+        return _extract_sql_comments(content), []
+    if ext in JS_TS_EXTS:
+        code_lines, comments = _scan_js_source_with_comments(
+            content, blank_strings=True, is_jsx=(ext in (".tsx", ".jsx"))
+        )
+        return comments, code_lines
+    comments = []
+    for ln, raw in enumerate(content.splitlines(), start=1):
+        col = _find_unquoted_hash(raw)
+        if col is not None:
+            comments.append((ln, raw[col:]))
+    return comments, []
+
+
+def _strip_python_comments_and_strings(content: str) -> list[str]:
+    lines = content.splitlines()
+    try:
+        out_chars = [list(ln) for ln in lines]
+        for tok in tokenize.generate_tokens(io.StringIO(content).readline):
+            if tok.type in (tokenize.STRING, tokenize.COMMENT):
+                (sr, sc), (er, ec) = tok.start, tok.end
+                for r in range(sr, min(er, len(out_chars)) + 1):
+                    row = out_chars[r - 1]
+                    c0 = sc if r == sr else 0
+                    c1 = ec if r == er else len(row)
+                    for c in range(c0, min(c1, len(row))):
+                        row[c] = " "
+        return ["".join(r) for r in out_chars]
+    except (tokenize.TokenError, IndentationError):
+        return []
+
+
 def parse_escape_hatches(
     rel_path: str, content: str, checked_lines: set[int] | None
 ) -> tuple[dict[int, set[str]], list[Violation]]:
-    """Parse `ovpt-back-guard-allow: <rule-id> <reason>` inside comments only."""
+    """Parse `ovpt-back-guard-allow: <rule-id> <reason>` strictly from lexed real comments."""
     allowed: dict[int, set[str]] = defaultdict(set)
     violations: list[Violation] = []
-    if Path(normalize_rel(rel_path)).name in ("ovpt_back_guard.py", "test_ovpt_back_guard.py"):
+    norm = normalize_rel(rel_path)
+    if norm in ESCAPE_SELF_PATHS or "ovpt-back-guard-allow" not in content.lower():
         return allowed, violations
 
-    for lineno, raw in enumerate(content.splitlines(), start=1):
-        if "ovpt-back-guard-allow" not in raw.lower():
+    comments, code_only = _extract_comments_for_file(norm, content)
+
+    for lineno, ctext in comments:
+        if "ovpt-back-guard-allow" not in ctext.lower():
             continue
-        m = COMMENT_ALLOW_RE.search(raw)
+        m = COMMENT_ALLOW_RE.search(ctext)
         if not m:
             if checked_lines is None or lineno in checked_lines:
                 violations.append(
@@ -625,15 +878,10 @@ def parse_escape_hatches(
                         file=rel_path,
                         line=lineno,
                         rule="GUARD-ALLOW-INVALID",
-                        message="Annotation `ovpt-back-guard-allow` malformée (doit être dans un commentaire avec un `<rule-id>`).",
+                        message="Annotation `ovpt-back-guard-allow` malformée (un `<rule-id>` valide est requis après `:`).",
                         fix_hint="Format requis : `// ovpt-back-guard-allow: <rule-id> <justification non vide>` (ou `#` / `--`).",
                     )
                 )
-            continue
-
-        # Ensure the comment marker itself is not inside an unescaped string literal
-        prefix = raw[: m.start()]
-        if _inside_open_quote(prefix):
             continue
 
         rule_tok = m.group(1).strip().lower()
@@ -674,16 +922,38 @@ def parse_escape_hatches(
         allowed[lineno].update(scopes)
         allowed[lineno + 1].update(scopes)
 
+    # Reject bare `ovpt-back-guard-allow` written in non-string code outside any comment
+    for lineno, code in enumerate(code_only, start=1):
+        if "ovpt-back-guard-allow" in code.lower():
+            if checked_lines is None or lineno in checked_lines:
+                violations.append(
+                    Violation(
+                        file=rel_path,
+                        line=lineno,
+                        rule="GUARD-ALLOW-INVALID",
+                        message="Annotation `ovpt-back-guard-allow` malformée (doit être dans un commentaire avec un `<rule-id>`).",
+                        fix_hint="Format requis : `// ovpt-back-guard-allow: <rule-id> <justification non vide>` (ou `#` / `--`).",
+                    )
+                )
+
     return allowed, violations
 
 
-def _inside_open_quote(prefix: str) -> bool:
+def _inside_open_quote(prefix: str, *, is_rust: bool = False) -> bool:
     quote: str | None = None
     i = 0
     n = len(prefix)
     while i < n:
         ch = prefix[i]
         if quote is None:
+            if is_rust and ch == "'":
+                char_end = _match_rust_char_literal(prefix, i)
+                if char_end is not None:
+                    i = char_end
+                    continue
+                # Rust lifetime (`'a`, `'static`) — NOT a string literal!
+                i += 1
+                continue
             if ch in ('"', "'", "`"):
                 quote = ch
         else:
@@ -841,33 +1111,71 @@ def _match_rust_char_literal(content: str, start: int) -> int | None:
     return None
 
 
+RUST_BLOCK_ITEM_KW_RE = re.compile(
+    r"\b(?:fn|struct|enum|impl|trait|mod|union|macro_rules!)\b"
+)
+
+
+def _match_cfg_test_attr(line: str, *, inner: bool = False) -> tuple[int, int] | None:
+    """Match balanced `#[cfg(...)]` (or `#![cfg(...)]`) evaluating positive `test` predicate (not `not(test)`)."""
+    pat = re.compile(r"#!\s*\[\s*cfg\s*\(" if inner else r"#\s*\[\s*cfg\s*\(")
+    for m in pat.finditer(line):
+        depth = 1
+        j = m.end()
+        n = len(line)
+        while j < n and depth > 0:
+            if line[j] == "(":
+                depth += 1
+            elif line[j] == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            continue
+        expr = line[m.end() : j - 1]
+        # Advance past closing `]`
+        k = j
+        while k < n and line[k].isspace():
+            k += 1
+        if k >= n or line[k] != "]":
+            continue
+        # Remove `not(...)` sub-predicates so `#[cfg(not(test))]` is NEVER treated as test-only!
+        cleaned = re.sub(r"\bnot\s*\([^()]*\)", "", expr)
+        if re.search(r"\btest\b", cleaned):
+            return (m.start(), k + 1)
+    return None
+
+
 def find_rust_cfg_test_lines(code_lines: list[str]) -> set[int]:
     """Return 1-based line numbers inside `#[cfg(test)]` items, `#![cfg(test)]` files, or `mod tests { ... }`."""
     n = len(code_lines)
-    if any(re.search(r"#!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", ln) for ln in code_lines[:30]):
+    if any(_match_cfg_test_attr(ln, inner=True) is not None for ln in code_lines):
         return set(range(1, n + 1))
 
     test_lines: set[int] = set()
     pending_cfg = False
+    pending_saw_item = False
     in_block = False
     brace_depth = 0
-    cfg_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|(?:any|all)\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]")
     mod_tests_re = re.compile(r"\bmod\s+tests?\b")
 
     for idx, code in enumerate(code_lines, start=1):
         s = code.strip()
         if not in_block:
-            if cfg_re.search(s):
+            span = _match_cfg_test_attr(s, inner=False)
+            if span is not None:
                 pending_cfg = True
+                pending_saw_item = False
                 test_lines.add(idx)
-                # Handle inline `#[cfg(test)] mod tests { ... }` on the same line
-                after = cfg_re.sub("", s)
-                if "{" in after:
-                    brace_depth = after.count("{") - after.count("}")
-                    in_block = brace_depth > 0
-                    pending_cfg = False
-                elif after.strip().endswith(";"):
-                    pending_cfg = False
+                after = (s[: span[0]] + s[span[1] :]).strip()
+                if after:
+                    if RUST_BLOCK_ITEM_KW_RE.search(after):
+                        pending_saw_item = True
+                    if "{" in after:
+                        brace_depth = after.count("{") - after.count("}")
+                        in_block = brace_depth > 0
+                        pending_cfg = False
+                    elif after.endswith(";") or (not pending_saw_item and (after.endswith(",") or after.count("}") > after.count("{"))):
+                        pending_cfg = False
                 continue
 
             if not pending_cfg and mod_tests_re.search(s) and "{" in s:
@@ -877,15 +1185,25 @@ def find_rust_cfg_test_lines(code_lines: list[str]) -> set[int]:
                 continue
 
             if pending_cfg:
-                test_lines.add(idx)
                 if not s or s.startswith("#["):
+                    test_lines.add(idx)
                     continue
+                # Unbalanced closing brace ends the enclosing struct/enum — do NOT swallow it!
+                if s.count("}") > s.count("{") and not s.startswith("{"):
+                    pending_cfg = False
+                    pending_saw_item = False
+                    continue
+                test_lines.add(idx)
+                if RUST_BLOCK_ITEM_KW_RE.search(s):
+                    pending_saw_item = True
                 if "{" in s:
                     brace_depth = s.count("{") - s.count("}")
                     in_block = brace_depth > 0
                     pending_cfg = False
-                elif s.endswith(";"):
+                    pending_saw_item = False
+                elif s.endswith(";") or (not pending_saw_item and s.endswith(",")):
                     pending_cfg = False
+                    pending_saw_item = False
         else:
             test_lines.add(idx)
             brace_depth += s.count("{") - s.count("}")
@@ -898,24 +1216,37 @@ def find_rust_cfg_test_lines(code_lines: list[str]) -> set[int]:
 def find_serde_deny_unknown_struct_lines(code_lines: list[str]) -> set[int]:
     """Return 1-based lines inside structs annotated with `#[serde(...deny_unknown_fields...)]`."""
     exempt: set[int] = set()
+    in_serde_attr = False
     pending = False
+    in_struct_sig = False
     in_struct = False
     depth = 0
     for idx, code in enumerate(code_lines, start=1):
         s = code.strip()
         if not in_struct:
-            if "deny_unknown_fields" in s and "serde" in s:
-                pending = True
+            if re.search(r"#\s*\[\s*serde\s*\(", s):
+                in_serde_attr = True
+            if in_serde_attr:
+                if "deny_unknown_fields" in s:
+                    pending = True
+                if "]" in s:
+                    in_serde_attr = False
                 continue
             if pending:
                 if not s or s.startswith("#["):
                     continue
                 if re.search(r"\bstruct\b", s):
+                    in_struct_sig = True
+                if in_struct_sig:
                     if "{" in s:
                         depth = s.count("{") - s.count("}")
                         in_struct = depth > 0
                         exempt.add(idx)
-                    pending = False
+                        pending = False
+                        in_struct_sig = False
+                    elif s.endswith(";"):
+                        pending = False
+                        in_struct_sig = False
                 else:
                     pending = False
         else:
@@ -934,7 +1265,7 @@ def has_rust_allow_reason_comment(raw_lines: list[str], lineno: int) -> bool:
         m = RUST_ALLOW_REASON_COMMENT_RE.search(raw_lines[idx])
         if not m:
             continue
-        if _inside_open_quote(raw_lines[idx][: m.start()]):
+        if _inside_open_quote(raw_lines[idx][: m.start()], is_rust=True):
             continue
         tag = m.group(1).strip()
         tail = m.group(2)
@@ -944,15 +1275,14 @@ def has_rust_allow_reason_comment(raw_lines: list[str], lineno: int) -> bool:
         tail_alnum = re.findall(r"[A-Za-z0-9À-ÖØ-öø-ÿ]", tail)
         if len(tail_alnum) >= 3:
             return True
-        # Also allow descriptive inline tag like `// ALLOW(ffi-abi-slot)` (not bare `ALLOW(reason)`)
         tag_low = tag.lower()
         if tag_low not in ("reason", "todo", "fixme", "wip", "tmp") and len(re.findall(r"[A-Za-z0-9]", tag)) >= 4:
             return True
     return False
 
 
-def _extract_rust_allow_tokens(code_lines: list[str], lineno: int) -> list[str]:
-    """Extract forbidden lint tokens from single-line or multi-line `#[allow(...)]` affecting `lineno`."""
+def _extract_rust_allow_tokens(code_lines: list[str], lineno: int) -> tuple[list[str], int]:
+    """Extract forbidden lint tokens + opening attr line from single/multi-line `#[allow(...)]` affecting `lineno`."""
     idx = lineno - 1
     code = code_lines[idx]
     low = code.lower()
@@ -965,25 +1295,24 @@ def _extract_rust_allow_tokens(code_lines: list[str], lineno: int) -> list[str]:
                 segment += " " + code_lines[nxt]
                 if ")]" in code_lines[nxt] or ")" in code_lines[nxt]:
                     break
-        return _parse_allow_segment(segment)
+        return _parse_allow_segment(segment), lineno
 
     # Case 2: line adds a forbidden lint token inside an existing multi-line `#[allow(...)]` opened above
-    if not any(tok in low for tok in ("dead_code", "unused", "unreachable_code", "clippy::all")):
-        return []
+    if not any(tok in low for tok in ("dead_code", "unused", "unreachable_code", "clippy::all", "warnings")):
+        return [], lineno
     for prev in range(idx - 1, max(-1, idx - 8), -1):
         prev_code = code_lines[prev]
         if ")]" in prev_code:
-            return []
+            return [], lineno
         if RUST_ALLOW_OPEN_RE.search(prev_code) and not RUST_ALLOW_ATTR_RE.search(prev_code):
-            # Only inspect tokens on `lineno` itself so pre-existing siblings aren't re-flagged
             cleaned = re.sub(r"[)\]\s]+", "", code)
             hits: list[str] = []
             for raw_tok in cleaned.split(","):
                 tok = raw_tok.strip().lower()
                 if tok in RUST_FORBIDDEN_ALLOW_TOKENS or tok.startswith("unused_"):
                     hits.append(tok)
-            return hits
-    return []
+            return hits, prev + 1
+    return [], lineno
 
 
 def _parse_allow_segment(segment: str) -> list[str]:
@@ -1049,13 +1378,20 @@ def check_guard_rust_safety(
                         )
                     )
 
-        # 3. Unjustified #[allow(dead_code | unused* | clippy::all)]
-        bad_allows = _extract_rust_allow_tokens(code_lines, lineno)
+        # 3. Unjustified #[allow(dead_code | unused* | clippy::all | warnings)]
+        bad_allows, open_ln = _extract_rust_allow_tokens(code_lines, lineno)
         if bad_allows:
+            if open_ln != lineno and (checked_lines is None or open_ln in checked_lines):
+                continue
             if (
                 is_line_allowed(allowed, lineno, "GUARD-RUST-SAFETY", "rust-allow")
+                or is_line_allowed(allowed, open_ln, "GUARD-RUST-SAFETY", "rust-allow")
                 or has_rust_allow_reason_comment(raw_lines, lineno)
-                or (lineno in serde_exempt_lines and all(t == "dead_code" for t in bad_allows))
+                or has_rust_allow_reason_comment(raw_lines, open_ln)
+                or (
+                    (lineno in serde_exempt_lines or open_ln in serde_exempt_lines)
+                    and all(t == "dead_code" for t in bad_allows)
+                )
             ):
                 continue
             toks = ", ".join(bad_allows)
@@ -1077,7 +1413,7 @@ def check_guard_rust_safety(
 # ---------------------------------------------------------------------------
 
 
-JS_REGEX_PREFIX_CHARS = frozenset("([{,;:=!?&|+-*%^~<>")
+JS_REGEX_PREFIX_CHARS = frozenset("([{,;:=!?&|+-*%^~")
 JS_REGEX_PREFIX_WORDS = frozenset({"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "await", "yield"})
 
 
@@ -1085,10 +1421,33 @@ def _can_start_js_regex(prev_text: str) -> bool:
     s = prev_text.rstrip()
     if not s:
         return True
+    if s[-1] == "<":
+        return False
     if s[-1] in JS_REGEX_PREFIX_CHARS:
         return True
     m = re.search(r"([A-Za-z_$][A-Za-z0-9_$]*)$", s)
     return bool(m and m.group(1) in JS_REGEX_PREFIX_WORDS)
+
+
+def _is_jsx_text_apostrophe(content: str, idx: int) -> bool:
+    """Detect prose apostrophes in JSX/TSX (`It's`, `L'état`, `Users' list`) so they never open JS strings."""
+    prev_ch = content[idx - 1] if idx > 0 else ""
+    next_ch = content[idx + 1] if idx + 1 < len(content) else ""
+    if prev_ch.isalpha() and next_ch.isalpha():
+        return True
+    # Check if there is no unescaped closing `'` before `<` or `\n` on this line
+    j = idx + 1
+    n = len(content)
+    while j < n and content[j] != "\n":
+        if content[j] == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if content[j] == "'":
+            return False
+        if content[j] == "<":
+            return True
+        j += 1
+    return True
 
 
 def _match_js_regex_literal(content: str, start: int) -> int | None:
@@ -1117,13 +1476,21 @@ def _match_js_regex_literal(content: str, start: int) -> int | None:
     return None
 
 
-def _scan_js_source(content: str, *, blank_strings: bool) -> list[str]:
-    """Strip JS/TS comments (and optionally strings/regexes) while preserving 1-based line alignment."""
+def _scan_js_source_with_comments(
+    content: str, *, blank_strings: bool, is_jsx: bool = False
+) -> tuple[list[str], list[tuple[int, str]]]:
+    """Scan JS/TS/JSX source tracking comments, single/double quotes (closed on NL), regexes & `${...}` template stacks."""
     out: list[str] = []
+    comments: list[tuple[int, str]] = []
     i = 0
     n = len(content)
+    lineno = 1
     in_block = False
+    block_seg_start = 0
+    block_seg_line = 1
     quote: str | None = None
+    # Stack of brace depths for `${ ... }` expressions nested inside template literals
+    tmpl_expr_depths: list[int] = []
 
     while i < n:
         ch = content[i]
@@ -1131,12 +1498,17 @@ def _scan_js_source(content: str, *, blank_strings: bool) -> list[str]:
 
         if in_block:
             if ch == "*" and nxt == "/":
+                comments.append((block_seg_line, content[block_seg_start : i + 2]))
                 in_block = False
                 out.append("  ")
                 i += 2
             elif ch == "\n":
+                comments.append((block_seg_line, content[block_seg_start:i]))
                 out.append("\n")
+                lineno += 1
                 i += 1
+                block_seg_start = i
+                block_seg_line = lineno
             else:
                 out.append(" ")
                 i += 1
@@ -1144,31 +1516,65 @@ def _scan_js_source(content: str, *, blank_strings: bool) -> list[str]:
 
         if quote is not None:
             if ch == "\\" and i + 1 < n:
-                if blank_strings:
-                    out.append("\n" if content[i + 1] == "\n" else "  ")
-                else:
-                    out.append(ch + content[i + 1])
+                if content[i + 1] == "\n":
+                    lineno += 1
+                out.append(("\n" if content[i + 1] == "\n" else "  ") if blank_strings else (ch + content[i + 1]))
                 i += 2
+                continue
+            if quote == "`" and ch == "$" and nxt == "{":
+                tmpl_expr_depths.append(1)
+                quote = None
+                out.append("  " if blank_strings else "${")
+                i += 2
+                continue
+            if ch == "\n":
+                lineno += 1
+                if quote in ('"', "'"):
+                    quote = None
+                out.append("\n")
+                i += 1
                 continue
             if ch == quote:
                 quote = None
                 out.append(" " if blank_strings else ch)
             else:
-                out.append(("\n" if ch == "\n" else " ") if blank_strings else ch)
+                out.append(" " if blank_strings else ch)
+            i += 1
+            continue
+
+        if ch == "\n":
+            lineno += 1
+            out.append("\n")
             i += 1
             continue
 
         if ch == "/" and nxt == "/":
+            start = i
             while i < n and content[i] != "\n":
                 out.append(" ")
                 i += 1
+            comments.append((lineno, content[start:i]))
             continue
 
         if ch == "/" and nxt == "*":
             in_block = True
+            block_seg_start = i
+            block_seg_line = lineno
             out.append("  ")
             i += 2
             continue
+
+        if tmpl_expr_depths:
+            if ch == "{":
+                tmpl_expr_depths[-1] += 1
+            elif ch == "}":
+                tmpl_expr_depths[-1] -= 1
+                if tmpl_expr_depths[-1] == 0:
+                    tmpl_expr_depths.pop()
+                    quote = "`"
+                    out.append(" " if blank_strings else "}")
+                    i += 1
+                    continue
 
         if ch == "/" and nxt not in ("/", "*", "\n", "") and _can_start_js_regex("".join(out[-32:])):
             re_end = _match_js_regex_literal(content, i)
@@ -1178,6 +1584,10 @@ def _scan_js_source(content: str, *, blank_strings: bool) -> list[str]:
                 continue
 
         if ch in ('"', "'", "`"):
+            if ch == "'" and is_jsx and _is_jsx_text_apostrophe(content, i):
+                out.append(ch)
+                i += 1
+                continue
             quote = ch
             out.append(" " if blank_strings else ch)
             i += 1
@@ -1186,17 +1596,21 @@ def _scan_js_source(content: str, *, blank_strings: bool) -> list[str]:
         out.append(ch)
         i += 1
 
-    return "".join(out).splitlines()
+    if in_block:
+        comments.append((block_seg_line, content[block_seg_start:n]))
+    return "".join(out).splitlines(), comments
 
 
-def strip_js_comments_keep_strings(content: str) -> list[str]:
+def strip_js_comments_keep_strings(content: str, *, is_jsx: bool = False) -> list[str]:
     """Strip `//` and `/* ... */` comments in JS/TS while preserving string/regex literals and line numbers."""
-    return _scan_js_source(content, blank_strings=False)
+    lines, _ = _scan_js_source_with_comments(content, blank_strings=False, is_jsx=is_jsx)
+    return lines
 
 
-def strip_js_comments_and_strings(content: str) -> list[str]:
+def strip_js_comments_and_strings(content: str, *, is_jsx: bool = False) -> list[str]:
     """Strip JS/TS comments, string/template literals and regex literals for production debug-leak detection."""
-    return _scan_js_source(content, blank_strings=True)
+    lines, _ = _scan_js_source_with_comments(content, blank_strings=True, is_jsx=is_jsx)
+    return lines
 
 
 def _is_cleanup_only_try_body(try_node: ast.Try) -> bool:
@@ -1219,28 +1633,30 @@ def _is_cleanup_only_try_body(try_node: ast.Try) -> bool:
     return True
 
 
-def _find_python_swallowed_except_lines(content: str) -> list[int]:
-    """Use Python AST to locate `except ...: pass` (or `...`) handlers outside teardown cleanups."""
+def _find_python_swallowed_except_pairs(content: str) -> list[tuple[int, int]]:
+    """Use Python AST (Try & TryStar) to locate `(handler_lineno, pass_lineno)` outside teardown cleanups."""
     try:
         tree = ast.parse(content)
     except SyntaxError:
         return [
-            idx
+            (idx, idx)
             for idx, ln in enumerate(content.splitlines(), start=1)
             if E2E_PY_ONELINE_EXCEPT_PASS_RE.match(ln)
         ]
 
-    # Track Try nodes that live inside a `finally` block (cleanup-only)
+    try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+
+    # Track Try/TryStar nodes that live inside a `finally` block (cleanup-only)
     finally_nodes: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Try) and node.finalbody:
+        if isinstance(node, try_types) and node.finalbody:
             for fstmt in node.finalbody:
                 for sub in ast.walk(fstmt):
                     finally_nodes.add(id(sub))
 
-    bad_lines: list[int] = []
+    bad_pairs: list[tuple[int, int]] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Try):
+        if not isinstance(node, try_types):
             continue
         if id(node) in finally_nodes or _is_cleanup_only_try_body(node):
             continue
@@ -1254,11 +1670,74 @@ def _find_python_swallowed_except_lines(content: str) -> list[int]:
                 for st in body
             )
             if is_pass_only:
-                bad_lines.append(getattr(handler, "lineno", 1))
-                pass_ln = getattr(body[0], "lineno", 0)
-                if pass_ln and pass_ln != getattr(handler, "lineno", 0):
-                    bad_lines.append(pass_ln)
-    return sorted(set(bad_lines))
+                h_ln = getattr(handler, "lineno", 1)
+                p_ln = getattr(body[0], "lineno", h_ln) or h_ln
+                bad_pairs.append((h_ln, p_ln))
+    return sorted(set(bad_pairs))
+
+
+def _preceding_method_before_catch(window: str, dot_catch_pos: int) -> str | None:
+    """Walk backward from `.catch(` across balanced `(...)` to return the chained method name (e.g. `click`, `fill`)."""
+    j = dot_catch_pos - 1
+    while j >= 0 and window[j].isspace():
+        j -= 1
+    if j < 0 or window[j] != ")":
+        return None
+    depth = 1
+    j -= 1
+    quote: str | None = None
+    while j >= 0 and depth > 0:
+        ch = window[j]
+        if quote is not None:
+            if ch == quote:
+                # Count preceding backslashes to know if escaped
+                bs = 0
+                k = j - 1
+                while k >= 0 and window[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 0:
+                    quote = None
+            j -= 1
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+        elif ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+        j -= 1
+    if depth != 0:
+        return None
+    while j >= 0 and window[j].isspace():
+        j -= 1
+    end_id = j + 1
+    while j >= 0 and (window[j].isalnum() or window[j] == "_"):
+        j -= 1
+    ident = window[j + 1 : end_id]
+    if not ident:
+        return None
+    while j >= 0 and window[j].isspace():
+        j -= 1
+    if j >= 0 and window[j] == ".":
+        return ident.lower()
+    return None
+
+
+def _line_has_ui_action_catch(scan_lines: list[str], lineno: int) -> bool:
+    """Detect `.click(...).catch(`, `.fill(fn()).catch(`, multiline `.click({\n ...\n }).catch(`, etc."""
+    line = scan_lines[lineno - 1]
+    if not E2E_CATCH_CALL_RE.search(line):
+        return False
+    start_ln = max(1, lineno - 12)
+    prefix = "\n".join(scan_lines[start_ln - 1 : lineno - 1])
+    base_offset = len(prefix) + (1 if prefix else 0)
+    window = (prefix + "\n" + line) if prefix else line
+    for m in E2E_CATCH_CALL_RE.finditer(line):
+        method = _preceding_method_before_catch(window, base_offset + m.start())
+        if method and method in E2E_SWALLOW_METHODS:
+            return True
+    return False
 
 
 def _check_e2e_line(
@@ -1273,6 +1752,21 @@ def _check_e2e_line(
     is_mocked_suite: bool,
 ) -> list[Violation]:
     violations: list[Violation] = []
+
+    if not is_line_allowed(allowed, lineno, "GUARD-E2E-NO-CHEAT", "e2e-swallow"):
+        if E2E_SKIP_SUBMIT_RE.search(raw_line):
+            violations.append(
+                Violation(
+                    file=rel_path,
+                    line=lineno,
+                    rule="GUARD-E2E-NO-CHEAT",
+                    message="Simulation sans soumission réelle (`without submitting`) interdite en E2E (règle GEMINI.md).",
+                    fix_hint="Exécutez le parcours métier complet jusqu'au bout (clic Envoyer/Créer + vérification résultat/API/BDD).",
+                )
+            )
+
+    if not line.strip():
+        return violations
 
     if not is_line_allowed(allowed, lineno, "GUARD-E2E-NO-CHEAT", "e2e-status"):
         if E2E_STATUS_LT_500_RE.search(line) or (
@@ -1300,7 +1794,7 @@ def _check_e2e_line(
                     fix_hint="Utilisez `await expect(loc).toBeVisible(); await loc.click();` afin que tout élément absent fasse échouer le test.",
                 )
             )
-        elif E2E_INLINE_ACTION_CATCH_RE.search(line):
+        elif not is_py and _line_has_ui_action_catch(scan_lines, lineno):
             violations.append(
                 Violation(
                     file=rel_path,
@@ -1308,28 +1802,6 @@ def _check_e2e_line(
                     rule="GUARD-E2E-NO-CHEAT",
                     message="Avalement d'échec UI (`.click().catch` / `.isVisible().catch` / `.fill().catch`) interdit en E2E.",
                     fix_hint="Supprimez `.catch(...)` et utilisez `await expect(loc).toBeVisible()` / action fail-fast (réservez `.catch()` à `finally`/`close()`).",
-                )
-            )
-        elif not is_py and E2E_LINE_START_CATCH_RE.search(line):
-            prev_nonempty = [ln.strip() for ln in scan_lines[max(0, lineno - 4) : lineno - 1] if ln.strip()]
-            if prev_nonempty and E2E_CHAINED_ACTION_TAIL_RE.search(prev_nonempty[-1]):
-                violations.append(
-                    Violation(
-                        file=rel_path,
-                        line=lineno,
-                        rule="GUARD-E2E-NO-CHEAT",
-                        message="Chaînage `.catch(...)` avalant une action UI Playwright interdit en E2E.",
-                        fix_hint="Supprimez `.catch(...)` et laissez le test échouer si l'élément ou l'action échoue.",
-                    )
-                )
-        if E2E_SKIP_SUBMIT_RE.search(raw_line):
-            violations.append(
-                Violation(
-                    file=rel_path,
-                    line=lineno,
-                    rule="GUARD-E2E-NO-CHEAT",
-                    message="Simulation sans soumission réelle (`without submitting`) interdite en E2E (règle GEMINI.md).",
-                    fix_hint="Exécutez le parcours métier complet jusqu'au bout (clic Envoyer/Créer + vérification résultat/API/BDD).",
                 )
             )
 
@@ -1360,19 +1832,18 @@ def check_guard_e2e_no_cheat(
         return []
 
     is_py = rel_path.endswith(".py")
+    is_jsx = Path(rel_path).suffix.lower() in (".tsx", ".jsx")
     is_mocked_suite = is_calibrated_mock_e2e_file(rel_path)
     raw_lines = content.splitlines()
     scan_lines = (
-        [re.sub(r"#.*$", "", ln) if not _inside_open_quote(ln.split("#", 1)[0]) else ln for ln in raw_lines]
+        _strip_python_comments(content)
         if is_py
-        else strip_js_comments_keep_strings(content)
+        else strip_js_comments_keep_strings(content, is_jsx=is_jsx)
     )
 
     violations: list[Violation] = []
     for lineno, line in enumerate(scan_lines, start=1):
         if checked_lines is not None and lineno not in checked_lines:
-            continue
-        if not line.strip():
             continue
         violations.extend(
             _check_e2e_line(
@@ -1389,16 +1860,20 @@ def check_guard_e2e_no_cheat(
 
     if is_py:
         reported_handlers: set[int] = set()
-        for bad_ln in _find_python_swallowed_except_lines(content):
-            if checked_lines is not None and bad_ln not in checked_lines:
+        for handler_ln, pass_ln in _find_python_swallowed_except_pairs(content):
+            if checked_lines is not None and handler_ln not in checked_lines and pass_ln not in checked_lines:
                 continue
-            if is_line_allowed(allowed, bad_ln, "GUARD-E2E-NO-CHEAT", "e2e-swallow") or bad_ln in reported_handlers:
+            if (
+                is_line_allowed(allowed, handler_ln, "GUARD-E2E-NO-CHEAT", "e2e-swallow")
+                or is_line_allowed(allowed, pass_ln, "GUARD-E2E-NO-CHEAT", "e2e-swallow")
+                or handler_ln in reported_handlers
+            ):
                 continue
-            reported_handlers.add(bad_ln)
+            reported_handlers.add(handler_ln)
             violations.append(
                 Violation(
                     file=rel_path,
-                    line=bad_ln,
+                    line=handler_ln,
                     rule="GUARD-E2E-NO-CHEAT",
                     message="Bloc `try / except: pass` avalant silencieusement une exception interdit en E2E (règle GEMINI.md).",
                     fix_hint="Supprimez l'avalement d'exception et laissez le test échouer (réservez `try/except` aux nettoyages `finally`/`close()`).",
@@ -1481,7 +1956,9 @@ def _find_python_debug_call_lines(content: str) -> list[tuple[int, str]]:
         return out
 
     pdb_module_aliases: set[str] = {"pdb", "ipdb", "pudb"}
+    pdb_class_aliases: set[str] = {"Pdb"}
     set_trace_aliases: set[str] = set()
+    breakpoint_aliases: set[str] = {"breakpoint"}
     builtin_aliases: set[str] = {"builtins"}
 
     for node in ast.walk(tree):
@@ -1496,6 +1973,15 @@ def _find_python_debug_call_lines(content: str) -> list[tuple[int, str]]:
                 for alias in node.names:
                     if alias.name == "set_trace":
                         set_trace_aliases.add(alias.asname or alias.name)
+                    elif alias.name == "Pdb":
+                        pdb_class_aliases.add(alias.asname or alias.name)
+                    elif alias.name == "*":
+                        set_trace_aliases.add("set_trace")
+                        pdb_class_aliases.add("Pdb")
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "breakpoint":
+                        breakpoint_aliases.add(alias.asname or alias.name)
 
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -1504,13 +1990,21 @@ def _find_python_debug_call_lines(content: str) -> list[tuple[int, str]]:
         fn = node.func
         ln = getattr(node, "lineno", 1)
         if isinstance(fn, ast.Name):
-            if fn.id == "breakpoint":
-                hits.append((ln, "breakpoint()"))
+            if fn.id in breakpoint_aliases:
+                hits.append((ln, f"{fn.id}()"))
             elif fn.id in set_trace_aliases:
                 hits.append((ln, f"{fn.id}()"))
         elif isinstance(fn, ast.Attribute):
-            if fn.attr == "set_trace" and isinstance(fn.value, ast.Name) and fn.value.id in pdb_module_aliases:
-                hits.append((ln, f"{fn.value.id}.set_trace()"))
+            if fn.attr == "set_trace":
+                if isinstance(fn.value, ast.Name) and fn.value.id in pdb_module_aliases:
+                    hits.append((ln, f"{fn.value.id}.set_trace()"))
+                elif isinstance(fn.value, ast.Call):
+                    ctor = fn.value.func
+                    if (
+                        (isinstance(ctor, ast.Attribute) and ctor.attr == "Pdb" and isinstance(ctor.value, ast.Name) and ctor.value.id in pdb_module_aliases)
+                        or (isinstance(ctor, ast.Name) and ctor.id in pdb_class_aliases)
+                    ):
+                        hits.append((ln, "Pdb().set_trace()"))
             elif fn.attr == "breakpoint" and isinstance(fn.value, ast.Name) and fn.value.id in builtin_aliases:
                 hits.append((ln, f"{fn.value.id}.breakpoint()"))
     return sorted(set(hits))
@@ -1529,7 +2023,8 @@ def check_guard_no_debug_leak(
         first_line = content.splitlines()[0] if content else ""
         if first_line.startswith("#!") and "node" in first_line.lower():
             return []
-        code_lines = strip_js_comments_and_strings(content)
+        is_jsx = Path(rel_path).suffix.lower() in (".tsx", ".jsx")
+        code_lines = strip_js_comments_and_strings(content, is_jsx=is_jsx)
         for lineno, code in enumerate(code_lines, start=1):
             if checked_lines is not None and lineno not in checked_lines:
                 continue
@@ -1656,9 +2151,8 @@ def _report_violations(violations: list[Violation], *, mode: str) -> int:
 
 
 def handle_pre_commit(repo_root: Path, *, strict: bool = False) -> int:
-    if not is_ovpt_repo(repo_root):
-        return 0
-    if is_merge_or_rebase_in_progress(repo_root):
+    is_nubi, is_ovpt, in_merge = _inspect_repo_git_meta(repo_root)
+    if is_nubi or not is_ovpt or in_merge:
         return 0
 
     staged_proc = subprocess.run(
@@ -1695,12 +2189,12 @@ def handle_pre_commit(repo_root: Path, *, strict: bool = False) -> int:
         norm = normalize_rel(rel)
         if norm in cache and cache[norm] is not None:
             return cache[norm]
-        fp = repo_root / norm
-        if fp.is_file():
-            cache[norm] = fp.read_text(encoding="utf-8", errors="replace")
-            return cache[norm]
         p = run_git(repo_root, "show", f":{norm}")
-        cache[norm] = p.stdout if p.returncode == 0 else None
+        if p.returncode == 0:
+            cache[norm] = p.stdout
+            return cache[norm]
+        fp = repo_root / norm
+        cache[norm] = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
         return cache[norm]
 
     violations = audit_changes(relevant, added_files, diffs, load_staged, strict=strict)
