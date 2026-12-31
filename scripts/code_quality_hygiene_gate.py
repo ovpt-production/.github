@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""OVPT M327 — Permanent Code Quality, Zero Dead Code, Anti-Legacy & E2E Integrity Gate.
+"""OVPT M327 / M330 / M331 — Permanent Code Quality, Zero Dead Code, Front & Back/E2E Hygiene Gate.
 
 Stdlib-only Python 3.12+ engine powering `.github/workflows/code-quality-hygiene-gate.yml`.
-Enforces 6 fail-closed gates (G1..G6) plus global stock ratchet ceilings:
+Enforces fail-closed gates (G1..G6 + G8 Front Guard + G9 Back/E2E Static Guard) plus stock ratchet:
   - G1: Rust dead code / unjustified #[allow(dead_code|unused*|clippy::all)] + cargo-machete
   - G2: Frontend TS/TSX dead code, unused npm deps, i18n fr==en parity & GEMINI.md E2E guard
   - G3: Python/Shell hygiene (ruff, shellcheck) + tracked junk ban (.pyc, __pycache__, ._*)
   - G4: Pre-GA Clean-Slate SQL discipline (PRE_GA_CLEAN_SLATE=true)
   - G5: Zero legacy/parasitic history + Open-Source Quick Start positive gate (ai-guard/Unleash)
   - G6: Modularity, anti-God-files (>800 lines), anti-fat-functions (>120 lines) & duplication
+  - G8: OVPT Front Guard CI mirror (`ovpt_front_guard.py` — testid, anti-raw-HTML, Direction 1 colors, i18n)
+  - G9: OVPT Back/E2E Static Guard CI mirror (`ovpt_back_guard.py` — Rust safety, E2E no-cheat, Pre-GA SQL, debug leaks)
 
 Exit codes:
   0 — PASS (or --dry-run)
@@ -30,6 +32,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from hygiene.gate_db_legacy_oss import run_g4_pre_ga_sql, run_g5_legacy_and_oss  # noqa: E402
+from hygiene.gate_front_back_guards import run_g8_front_guard, run_g9_back_guard  # noqa: E402
 from hygiene.gate_frontend_e2e import run_g2_frontend_e2e  # noqa: E402
 from hygiene.gate_modularity import run_g6_modularity  # noqa: E402
 from hygiene.gate_rust_py_sh import run_g1_rust, run_g3_python_shell  # noqa: E402
@@ -67,6 +70,8 @@ def _extract_summary_metrics(gates: list[GateResult]) -> dict[str, Any]:
         "e2e_anti_complacency_violations": 0,
         "i18n_parity_errors": 0,
         "oss_quickstart_status": "N/A",
+        "front_guard_violations": 0,
+        "back_guard_violations": 0,
     }
     for g in gates:
         for k in merged:
@@ -153,7 +158,7 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
         "",
         "### Indicateurs Qualité (Control Tower)",
         "",
-        f"`dead_code_allows={m['dead_code_allows']}` · `unused_deps={m['unused_deps']}` · `migrations_count={m['migrations_count']}` · `god_files_gt_800={m['god_files_gt_800']}` · `e2e_violations={m['e2e_anti_complacency_violations']}` · `oss_quickstart={m['oss_quickstart_status']}`",
+        f"`dead_code_allows={m['dead_code_allows']}` · `unused_deps={m['unused_deps']}` · `migrations_count={m['migrations_count']}` · `god_files_gt_800={m['god_files_gt_800']}` · `e2e_violations={m['e2e_anti_complacency_violations']}` · `g8_front={m['front_guard_violations']}` · `g9_back={m['back_guard_violations']}` · `oss_quickstart={m['oss_quickstart_status']}`",
     ])
 
     findings = [f for g in report["gates"] for f in g["findings"]]
@@ -184,6 +189,8 @@ def run_hygiene_gate(
     strict_ratchet: bool = False,
     ratchet_file: Path | None = None,
     run_external_tools: bool = False,
+    enable_front_guard: bool = True,
+    enable_back_guard: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     tracked = git_tracked_files(repo_root)
@@ -206,6 +213,8 @@ def run_hygiene_gate(
         pre_ga_clean_slate=pre_ga_clean_slate,
         strict_ratchet=strict_ratchet,
         run_external_tools=run_external_tools,
+        base_ref=base_ref,
+        head_ref=head_ref,
     )
 
     gates: list[GateResult] = [
@@ -215,6 +224,8 @@ def run_hygiene_gate(
         run_g4_pre_ga_sql(ctx, enabled=has_sql),
         run_g5_legacy_and_oss(ctx, is_oss_quickstart=is_oss_quickstart),
         run_g6_modularity(ctx),
+        run_g8_front_guard(ctx, enabled=(has_frontend and enable_front_guard)),
+        run_g9_back_guard(ctx, enabled=enable_back_guard),
     ]
     summary_metrics = _extract_summary_metrics(gates)
 
@@ -258,6 +269,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--is-oss-quickstart", default="false")
     p.add_argument("--pre-ga-clean-slate", default=os.environ.get("PRE_GA_CLEAN_SLATE", "true"))
     p.add_argument("--strict-ratchet", default="false")
+    p.add_argument("--enable-front-guard", default="true")
+    p.add_argument("--enable-back-guard", default="true")
     p.add_argument("--ratchet-file", type=Path, default=None)
     p.add_argument("--run-external-tools", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -293,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
         strict_ratchet=_str_bool(args.strict_ratchet),
         ratchet_file=args.ratchet_file,
         run_external_tools=args.run_external_tools,
+        enable_front_guard=_str_bool(args.enable_front_guard, default=True),
+        enable_back_guard=_str_bool(args.enable_back_guard, default=True),
         dry_run=args.dry_run,
     )
 
@@ -314,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(f"migrations_count={m['migrations_count']}\n")
             fh.write(f"god_files_gt_800={m['god_files_gt_800']}\n")
             fh.write(f"oss_quickstart_status={m['oss_quickstart_status']}\n")
+            fh.write(f"front_guard_violations={m['front_guard_violations']}\n")
+            fh.write(f"back_guard_violations={m['back_guard_violations']}\n")
 
     print(summary_md)
     if report["errors"] > 0 and not args.dry_run:

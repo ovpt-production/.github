@@ -4,8 +4,12 @@ on:
   pull_request:
     paths:
       - 'scripts/code_quality_hygiene_gate.py'
+      - 'scripts/ovpt_front_guard.py'
+      - 'scripts/ovpt_back_guard.py'
       - 'scripts/hygiene/**'
       - 'scripts/test_code_quality_hygiene_gate.py'
+      - 'scripts/test_ovpt_front_guard.py'
+      - 'scripts/test_ovpt_back_guard.py'
       - '.github/workflows/code-quality-hygiene-gate.yml'
       - '.github/workflows/code-quality-self-check.yml'
   merge_group:
@@ -16,7 +20,7 @@ permissions:
 
 jobs:
   unit-and-mutation-tests:
-    name: Hygiene Gate Unit & Negative Mutation Tests (G1..G6)
+    name: Hygiene Gate Unit & Negative Mutation Tests (G1..G9)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -50,12 +54,36 @@ jobs:
           install -m 0755 "$(find "$W" -type f -name shellcheck | head -n 1)" "$BIN_DIR/shellcheck"
           rm -rf "$W"
 
-      - name: Run unit + G1..G6 negative mutation tests & dogfood self-check
+      - name: Run unit + G1..G9 negative mutation tests, G8/G9 guard suites & dogfood self-check
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B -m py_compile scripts/code_quality_hygiene_gate.py scripts/hygiene/*.py scripts/test_code_quality_hygiene_gate.py
+          python3 -B -m py_compile \
+            scripts/code_quality_hygiene_gate.py \
+            scripts/ovpt_front_guard.py \
+            scripts/ovpt_back_guard.py \
+            scripts/hygiene/*.py \
+            scripts/test_code_quality_hygiene_gate.py \
+            scripts/test_ovpt_front_guard.py \
+            scripts/test_ovpt_back_guard.py
           python3 -B -m unittest -v scripts/test_code_quality_hygiene_gate.py
+
+          HOOKS_TEST_DIR="${RUNNER_TEMP}/ovpt-hooks-selfcheck"
+          rm -rf "$HOOKS_TEST_DIR"
+          mkdir -p "$HOOKS_TEST_DIR"
+          cp scripts/ovpt_front_guard.py scripts/ovpt_back_guard.py \
+             scripts/test_ovpt_front_guard.py scripts/test_ovpt_back_guard.py \
+             "$HOOKS_TEST_DIR/"
+          cat > "$HOOKS_TEST_DIR/pre-commit" <<'HOOK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          python3 -B "${HOOK_DIR}/ovpt_front_guard.py" pre-commit "$@"
+          python3 -B "${HOOK_DIR}/ovpt_back_guard.py" pre-commit "$@"
+          HOOK
+          chmod +x "$HOOKS_TEST_DIR/pre-commit" "$HOOKS_TEST_DIR/ovpt_front_guard.py" "$HOOKS_TEST_DIR/ovpt_back_guard.py"
+          python3 -B -m unittest discover -v -s "$HOOKS_TEST_DIR" -p 'test_ovpt_*_guard.py'
+
           python3 -B scripts/code_quality_hygiene_gate.py \
             --repo-root . \
             --mode full \
