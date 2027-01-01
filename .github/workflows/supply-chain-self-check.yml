@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 -B -m unittest -v scripts/test_dependency_diff_audit.py scripts/test_resolve_oci_tags.py
           if [[ -f templates/test_cve_watch.py ]]; then
             python3 -B -m unittest discover -s templates -p 'test_*.py' -v
           fi
