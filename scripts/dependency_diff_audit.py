@@ -302,11 +302,160 @@ def _is_test_path(member_path: str) -> bool:
     return any(seg in norm for seg in TEST_PATH_SEGMENTS)
 
 
+_RUST_MOD_DECL_RE = re.compile(
+    r"(?P<attrs>(?:#\[[^\[\]]*\]\s*)*)"
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"mod\s+(?P<ident>[A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
+_RUST_INCLUDE_RE = re.compile(r"\binclude!\s*\(\s*([^)]+)\)")
+_RUST_PATH_ATTR_RE = re.compile(r"#\[\s*path\s*=\s*([^\]]+)\]")
+_CARGO_TOML_PATH_RE = re.compile(r"""(?m)^\s*path\s*=\s*["']([^"']+)["']""")
+
+
+def _strip_rust_comments(src: str) -> str:
+    """Strip Rust `//` and nested `/* ... */` comments while preserving string/raw-string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_start = -1
+        if ch == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            raw_start = i
+        elif (
+            ch in ("b", "c")
+            and i + 1 < n
+            and src[i + 1] == "r"
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            raw_start = i + 1
+        if raw_start >= 0:
+            j = raw_start + 1
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - (raw_start + 1)
+                end_marker = '"' + ("#" * hashes)
+                end_idx = src.find(end_marker, j + 1)
+                if end_idx == -1:
+                    out.append(src[i:])
+                    break
+                end_pos = end_idx + len(end_marker)
+                out.append(src[i:end_pos])
+                i = end_pos
+                continue
+        # Normal / byte string literals: "..."
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        # Char literals (distinguish from lifetimes like `'a` / `'static`)
+        if ch == "'" and i + 2 < n:
+            if src[i + 1] == "\\":
+                end_q = src.find("'", i + 2)
+                if end_q != -1 and end_q - i <= 12:
+                    out.append(src[i : end_q + 1])
+                    i = end_q + 1
+                    continue
+            elif src[i + 2] == "'" and src[i + 1] != "\n":
+                out.append(src[i : i + 3])
+                i += 3
+                continue
+        # Line comment (`//`, `///`, `//!`)
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        # Nested block comment (`/* ... */`)
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if src[j] == "/" and j + 1 < n and src[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif src[j] == "*" and j + 1 < n and src[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    if src[j] == "\n":
+                        out.append("\n")
+                    j += 1
+            out.append(" ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_cfg_test_only_rust_modules(
+    stripped_rs_files: dict[str, str],
+    cargo_toml_paths: list[str],
+) -> set[str]:
+    """Return `.rs` paths declared exclusively via `#[cfg(test)] mod <name>;` (fail-closed)."""
+    cfg_test_targets: set[str] = set()
+    non_test_targets: set[str] = set()
+    unsafe_ref_tokens: list[str] = list(cargo_toml_paths)
+
+    for rel, code in stripped_rs_files.items():
+        for inc in _RUST_INCLUDE_RE.finditer(code):
+            unsafe_ref_tokens.append(inc.group(1))
+        for pat in _RUST_PATH_ATTR_RE.finditer(code):
+            unsafe_ref_tokens.append(pat.group(1))
+        rel_dir = os.path.dirname(rel)
+        base = os.path.basename(rel)
+        stem = base[:-3] if base.endswith(".rs") else base
+        mod_dir = rel_dir if base in ("lib.rs", "main.rs", "mod.rs") else (f"{rel_dir}/{stem}" if rel_dir else stem)
+
+        for m in _RUST_MOD_DECL_RE.finditer(code):
+            ident = m.group("ident")
+            attrs = re.findall(r"#\[([^\[\]]*)\]", m.group("attrs") or "")
+            candidates = (
+                f"{mod_dir}/{ident}.rs" if mod_dir else f"{ident}.rs",
+                f"{mod_dir}/{ident}/mod.rs" if mod_dir else f"{ident}/mod.rs",
+            )
+            has_path_attr = any(re.match(r"^\s*path\s*=", a) for a in attrs)
+            has_exact_cfg_test = any(re.fullmatch(r"\s*cfg\s*\(\s*test\s*\)\s*", a) for a in attrs)
+            if has_exact_cfg_test and not has_path_attr:
+                cfg_test_targets.update(candidates)
+            else:
+                non_test_targets.update(candidates)
+
+    test_only: set[str] = set()
+    for rel in stripped_rs_files:
+        norm = rel.lstrip("./")
+        base = os.path.basename(norm)
+        if base in ("lib.rs", "main.rs", "build.rs") or norm.startswith("src/bin/"):
+            continue
+        if norm not in cfg_test_targets or norm in non_test_targets:
+            continue
+        if any(base in tok or norm in tok for tok in unsafe_ref_tokens):
+            continue
+        test_only.add(rel)
+    return test_only
+
+
 def scan_rust_crate_tarball(archive_bytes: bytes) -> dict[str, list[str]]:
     """Inspect a `.crate` tarball statically for capability markers."""
     caps: dict[str, list[str]] = {}
     if len(archive_bytes) > MAX_ARCHIVE_BYTES:
         return caps
+    stripped_rs_files: dict[str, str] = {}
+    cargo_toml_paths: list[str] = []
     try:
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
             for member in tf.getmembers():
@@ -321,6 +470,7 @@ def scan_rust_crate_tarball(archive_bytes: bytes) -> dict[str, list[str]]:
                     raw = tf.extractfile(member)
                     if raw:
                         txt = raw.read(MAX_MEMBER_BYTES).decode("utf-8", errors="ignore")
+                        cargo_toml_paths.extend(_CARGO_TOML_PATH_RE.findall(txt))
                         if re.search(r"(?m)^\s*proc-macro\s*=\s*true\b", txt):
                             caps.setdefault("proc_macro", []).append("Cargo.toml:proc-macro=true")
                         if re.search(r'(?m)^\s*build\s*=\s*"[^"]+"', txt):
@@ -331,13 +481,19 @@ def scan_rust_crate_tarball(archive_bytes: bytes) -> dict[str, list[str]]:
                 if not raw:
                     continue
                 txt = raw.read(MAX_MEMBER_BYTES).decode("utf-8", errors="ignore")
-                for cap_name, regexes in RUST_CAPABILITY_PATTERNS.items():
-                    for rx in regexes:
-                        if rx.search(txt):
-                            caps.setdefault(cap_name, []).append(rel)
-                            break
+                stripped_rs_files[rel] = _strip_rust_comments(txt)
     except (tarfile.TarError, OSError):
         return caps
+
+    cfg_test_only = _find_cfg_test_only_rust_modules(stripped_rs_files, cargo_toml_paths)
+    for rel, code in stripped_rs_files.items():
+        if rel in cfg_test_only:
+            continue
+        for cap_name, regexes in RUST_CAPABILITY_PATTERNS.items():
+            for rx in regexes:
+                if rx.search(code):
+                    caps.setdefault(cap_name, []).append(rel)
+                    break
     return {k: sorted(set(v))[:6] for k, v in caps.items()}
 
 

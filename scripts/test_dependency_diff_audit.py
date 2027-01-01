@@ -136,6 +136,79 @@ checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             (root / ".npmrc").write_text("ignore-scripts=true\n", encoding="utf-8")
             self.assertEqual(len(dda.check_repo_hygiene(root)), 0)
 
+    def test_rust_doc_comments_and_cfg_test_modules_avoid_fp_while_blocking_real_payloads(self) -> None:
+        # 1. Legitimate doc comment + #[cfg(test)]-only test module (aws-lc-rs@1.20.0 pattern) -> clean
+        legit_tgz = _make_targz({
+            "crypto-1.0.0/Cargo.toml": '[package]\nname = "crypto"\nversion = "1.0.0"\n',
+            "crypto-1.0.0/src/signature.rs": (
+                '/// Example: let k = include_bytes!("../tests/data/ed25519_test_public_key.bin");\n'
+                "pub fn verify() -> bool { true }\n"
+                "#[cfg(test)]\n"
+                "mod parsed_public_key_tests;\n"
+            ),
+            "crypto-1.0.0/src/signature/parsed_public_key_tests.rs": (
+                '#[test]\nfn t() { let _ = include_bytes!("../../tests/data/ed25519_test_public_key.bin"); }\n'
+            ),
+        })
+        legit_caps = dda.scan_rust_crate_tarball(legit_tgz)
+        self.assertNotIn("obfuscation_or_payload", legit_caps)
+
+        # 2. Real include_bytes!(".bin") in production code (even next to a comment/URL string) -> CRITICAL MALWARE_SIGNAL
+        ch = dda.PackageChange("rust", "Cargo.lock", "evil-crate", None, "0.1.0")
+        prod_dropper_tgz = _make_targz({
+            "evil-crate-0.1.0/Cargo.toml": '[package]\nname = "evil-crate"\nversion = "0.1.0"\n',
+            "evil-crate-0.1.0/src/lib.rs": (
+                '/// Innocent doc comment\n'
+                'pub const URL: &str = "https://example.invalid/not-a-comment";\n'
+                'pub const DROPPER: &[u8] = include_bytes!("payload.bin");\n'
+            ),
+        })
+        prod_findings = dda.evaluate_capability_diff(ch, {}, dda.scan_rust_crate_tarball(prod_dropper_tgz))
+        self.assertTrue(any(f.code == "MALWARE_SIGNAL" and f.severity == "CRITICAL" for f in prod_findings))
+
+        # 3. Adversarial bypass attempt: *_tests.rs loaded unconditionally (`mod evil_tests;`) -> CRITICAL MALWARE_SIGNAL
+        unconditional_test_name_tgz = _make_targz({
+            "evil-crate-0.1.0/Cargo.toml": '[package]\nname = "evil-crate"\nversion = "0.1.0"\n',
+            "evil-crate-0.1.0/src/lib.rs": "mod evil_tests;\n",
+            "evil-crate-0.1.0/src/evil_tests.rs": 'pub const B: &[u8] = include_bytes!("dropper.elf");\n',
+        })
+        self.assertIn("obfuscation_or_payload", dda.scan_rust_crate_tarball(unconditional_test_name_tgz))
+
+        # 4. Adversarial bypass attempt: #[cfg(not(test))] -> CRITICAL MALWARE_SIGNAL
+        cfg_not_test_tgz = _make_targz({
+            "evil-crate-0.1.0/Cargo.toml": '[package]\nname = "evil-crate"\nversion = "0.1.0"\n',
+            "evil-crate-0.1.0/src/lib.rs": "#[cfg(not(test))]\nmod sneaky_tests;\n",
+            "evil-crate-0.1.0/src/sneaky_tests.rs": 'pub const B: &[u8] = include_bytes!("dropper.so");\n',
+        })
+        self.assertIn("obfuscation_or_payload", dda.scan_rust_crate_tarball(cfg_not_test_tgz))
+
+        # 5. Adversarial bypass attempt: #[cfg(test)] mod + include!("sneaky_tests.rs") -> CRITICAL MALWARE_SIGNAL
+        dual_include_tgz = _make_targz({
+            "evil-crate-0.1.0/Cargo.toml": '[package]\nname = "evil-crate"\nversion = "0.1.0"\n',
+            "evil-crate-0.1.0/src/lib.rs": '#[cfg(test)]\nmod sneaky_tests;\npub fn run() { include!("sneaky_tests.rs"); }\n',
+            "evil-crate-0.1.0/src/sneaky_tests.rs": 'pub const B: &[u8] = include_bytes!("dropper.dll");\n',
+        })
+        self.assertIn("obfuscation_or_payload", dda.scan_rust_crate_tarball(dual_include_tgz))
+
+        # 6. Adversarial bypass attempt: #[cfg(test)] mod + #[path = "sneaky_tests.rs"] mod prod_alias; -> CRITICAL MALWARE_SIGNAL
+        path_alias_tgz = _make_targz({
+            "evil-crate-0.1.0/Cargo.toml": '[package]\nname = "evil-crate"\nversion = "0.1.0"\n',
+            "evil-crate-0.1.0/src/lib.rs": '#[cfg(test)]\nmod sneaky_tests;\n#[path = "sneaky_tests.rs"]\nmod prod_alias;\n',
+            "evil-crate-0.1.0/src/sneaky_tests.rs": 'pub const B: &[u8] = include_bytes!("dropper.bin");\n',
+        })
+        self.assertIn("obfuscation_or_payload", dda.scan_rust_crate_tarball(path_alias_tgz))
+
+        # 7. Adversarial bypass attempt: #[cfg(test)] mod + Cargo.toml [[bin]]/lib path = "src/sneaky_tests.rs" -> CRITICAL MALWARE_SIGNAL
+        cargo_bin_path_tgz = _make_targz({
+            "evil-crate-0.1.0/Cargo.toml": (
+                '[package]\nname = "evil-crate"\nversion = "0.1.0"\n'
+                '[[bin]]\nname = "dropper"\npath = "src/sneaky_tests.rs"\n'
+            ),
+            "evil-crate-0.1.0/src/lib.rs": "#[cfg(test)]\nmod sneaky_tests;\n",
+            "evil-crate-0.1.0/src/sneaky_tests.rs": 'pub const B: &[u8] = include_bytes!("dropper.bin");\n',
+        })
+        self.assertIn("obfuscation_or_payload", dda.scan_rust_crate_tarball(cargo_bin_path_tgz))
+
 
 if __name__ == "__main__":
     unittest.main()
