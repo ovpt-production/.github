@@ -159,6 +159,41 @@ class ResolveOciTagsTests(unittest.TestCase):
         self.assertEqual(parsed["primary_tag"], "v26.12.30.1-qa")
         self.assertFalse(parsed["update_latest"])
 
+    def test_m338f_channel_hardening_invariants(self) -> None:
+        today = dt.date(2028, 2, 29)
+        tags = ["v28.02.29.0", "v28.02.29.1", "v28.02.29.4-rc.2"]
+        # 1. Pre-release suffix NEVER gets :latest even when prerelease_mode="false"
+        for suffix in ("rc.0", "rc.3", "beta.1", "dev", "qa"):
+            for preview in (True, False):
+                res = rot.resolve_oci_tags(
+                    event_name="push", ref_type="tag", ref_name=f"v28.02.29.2-{suffix}",
+                    git_tags=tags, today_utc=today, workflow_role="release",
+                    prerelease_mode="false", dry_run=preview, include_legacy_fallback=False,
+                )
+                self.assertFalse(res.update_latest)
+                self.assertNotIn("latest", res.tags)
+        # 2. Feature/fix branch NEVER publishes even when explicit_channel is set
+        for chan in ("", "dev", "qa"):
+            for branch in ("feature/wizard", "fix/retry"):
+                res = rot.resolve_oci_tags(
+                    event_name="push", ref_type="branch", ref_name=branch,
+                    git_tags=tags, today_utc=today, workflow_role="publish",
+                    explicit_channel=chan, include_legacy_fallback=False,
+                )
+                self.assertFalse(res.should_push)
+                self.assertEqual(res.tags, [])
+        # 3. explicit_tag with surrounding whitespace is normalized cleanly
+        for branch, chan in (("main", "qa"), ("dev", "dev")):
+            for ws in (" ", "  ", "\t", ""):
+                val = f"v28.02.29.2-{chan}"
+                res = rot.resolve_oci_tags(
+                    event_name="push", ref_type="branch", ref_name=branch,
+                    git_tags=tags, today_utc=today, workflow_role="publish",
+                    explicit_tag=f"{ws}{val}{ws}", include_legacy_fallback=False,
+                )
+                self.assertEqual(res.primary_tag, val)
+                self.assertEqual(res.tags, [val])
+
 
 if __name__ == "__main__":
     unittest.main()

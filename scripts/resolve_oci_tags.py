@@ -224,35 +224,34 @@ def resolve_oci_tags(
                 reason="pull_request builds never push remote OCI tags",
             )
 
+        if rname not in ("dev", "main"):
+            return TagResolution(
+                channel="non-protected-branch",
+                should_push=False,
+                primary_tag="",
+                tags=[],
+                update_latest=False,
+                base_calver="",
+                source_candidates=[],
+                reason=f"branch {rname!r} is neither 'dev' nor 'main' — push disabled",
+            )
+
         chan = (explicit_channel or "").strip().lower()
         if not chan:
-            if rname == "main":
-                chan = "qa"
-            elif rname == "dev":
-                chan = "dev"
-            else:
-                return TagResolution(
-                    channel="non-protected-branch",
-                    should_push=False,
-                    primary_tag="",
-                    tags=[],
-                    update_latest=False,
-                    base_calver="",
-                    source_candidates=[],
-                    reason=f"branch {rname!r} is neither 'dev' nor 'main' — push disabled",
-                )
+            chan = "qa" if rname == "main" else "dev"
 
         if chan not in ("dev", "qa"):
             raise ValueError(f"Invalid publish channel {chan!r}: only 'dev' and 'qa' are permitted in publish workflows")
 
-        if explicit_tag:
-            if "latest" in explicit_tag.lower():
+        exp_tag = (explicit_tag or "").strip()
+        if exp_tag:
+            if "latest" in exp_tag.lower():
                 raise ValueError("Tag 'latest' is strictly forbidden in non-PROD publish workflows")
-            parsed_exp = parse_calver(explicit_tag)
+            parsed_exp = parse_calver(exp_tag)
             if not parsed_exp or parsed_exp[4] != chan:
-                raise ValueError(f"Explicit publish tag {explicit_tag!r} must match vYY.MM.DD.FIX-{chan}")
+                raise ValueError(f"Explicit publish tag {exp_tag!r} must match vYY.MM.DD.FIX-{chan}")
             base = f"v{parsed_exp[0]:02d}.{parsed_exp[1]:02d}.{parsed_exp[2]:02d}.{parsed_exp[3]}"
-            primary = explicit_tag
+            primary = exp_tag
         else:
             base = next_calver_for_date(tag_list, today_utc)
             primary = f"{base}-{chan}"
@@ -281,9 +280,7 @@ def resolve_oci_tags(
     base = f"v{parsed[0]:02d}.{parsed[1]:02d}.{parsed[2]:02d}.{parsed[3]}"
     suffix = parsed[4]
     pm = (prerelease_mode or "auto").strip().lower()
-    is_prerelease = (pm == "true") or (pm == "auto" and bool(suffix))
-    if suffix in ("dev", "qa"):
-        is_prerelease = True
+    is_prerelease = (pm == "true") or bool(suffix)
 
     candidates = compute_release_source_candidates(
         target,
