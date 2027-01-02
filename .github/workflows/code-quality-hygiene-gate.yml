@@ -116,7 +116,8 @@ jobs:
           && inputs.runs_on
           || (inputs.is_public
               && (vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04')
-              || (vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04'))
+              || (!(inputs.has_rust && inputs.run_cargo_clippy) && !(inputs.has_frontend && inputs.run_tsc) && vars.CI_LIGHT_RUNS_ON && fromJSON(vars.CI_LIGHT_RUNS_ON)
+                  || (vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04')))
       }}
     timeout-minutes: 20
     outputs:

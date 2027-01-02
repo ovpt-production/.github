@@ -43,7 +43,8 @@ jobs:
           && 'ubuntu-24.04'
           || (inputs.is_public
               && (vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04')
-              || (vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04'))
+              || (vars.CI_LIGHT_RUNS_ON && fromJSON(vars.CI_LIGHT_RUNS_ON)
+                  || (vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04')))
       }}
     timeout-minutes: 15
     steps:
